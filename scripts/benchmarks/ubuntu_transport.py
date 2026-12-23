@@ -28,30 +28,35 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import platform
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, TYPE_CHECKING, Any, Literal
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from boot_telemetry import collect_boot_telemetry, summarize_boot_telemetry  # noqa: E402
+if TYPE_CHECKING:
+    from scripts.benchmarks.boot_telemetry import collect_boot_telemetry, summarize_boot_telemetry
+else:
+    from boot_telemetry import collect_boot_telemetry, summarize_boot_telemetry
 
-from smolvm.facade import SmolVM, _build_auto_config  # noqa: E402
-from smolvm.images.published import _images_release_tag  # noqa: E402
-from smolvm.types import SnapshotType  # noqa: E402
-from smolvm.vm import SmolVMManager, resolve_data_dir  # noqa: E402
+from celesto.facade import Celesto, _build_auto_config  # noqa: E402
+from celesto.images.published import _images_release_tag  # noqa: E402
+from celesto.types import SnapshotType  # noqa: E402
+from celesto.vm import CelestoManager, resolve_data_dir  # noqa: E402
 
-logger = logging.getLogger("smolvm.bench.ubuntu_transport")
+logger = logging.getLogger("celesto.bench.ubuntu_transport")
 
 RootfsSource = Literal["published", "current-init"]
 Transport = Literal["ssh", "vsock"]
@@ -113,7 +118,7 @@ def _stats(values: list[float]) -> dict[str, Any]:
     }
 
 
-def _safe_teardown(vm: SmolVM | None) -> None:
+def _safe_teardown(vm: Celesto | None) -> None:
     if vm is None:
         return
     with suppress(Exception):
@@ -123,11 +128,11 @@ def _safe_teardown(vm: SmolVM | None) -> None:
 
 
 def _safe_delete_snapshot(snapshot_id: str) -> None:
-    with suppress(Exception), SmolVMManager() as sdk:
+    with suppress(Exception), CelestoManager() as sdk:
         sdk.delete_snapshot(snapshot_id)
 
 
-def _vm_log_path(vm: SmolVM | None) -> Path | None:
+def _vm_log_path(vm: Celesto | None) -> Path | None:
     """Return the runtime log path for a benchmark VM."""
     vm_id = getattr(vm, "_vm_id", None)
     if not vm_id:
@@ -160,7 +165,7 @@ def rootfs_with_current_init(rootfs_path: Path, *, cache_dir: Path | None = None
 
     rootfs_path = rootfs_path.resolve()
     fingerprint = _current_init_fingerprint(rootfs_path)
-    cache_root = cache_dir or (Path.home() / ".smolvm" / "benchmarks" / "current-init")
+    cache_root = cache_dir or (Path.home() / ".celesto" / "benchmarks" / "current-init")
     cache_root.mkdir(parents=True, exist_ok=True)
 
     target = cache_root / f"{rootfs_path.parent.name}-{fingerprint}.ext4"
@@ -195,6 +200,7 @@ def _config_for_variant(
     rootfs_source: RootfsSource,
 ) -> tuple[Any, str | None, Path, Path | None]:
     config, ssh_key_path = _build_auto_config(os="ubuntu", backend=backend, vm_name=vm_name)
+    assert config.rootfs_path is not None
     published_rootfs = Path(config.rootfs_path)
     patched_rootfs = None
     if rootfs_source == "current-init":
@@ -214,7 +220,7 @@ def _run_one(
 ) -> dict[str, Any]:
     vm_name = f"bench-{backend[:2]}-{transport[:2]}-{uuid.uuid4().hex[:8]}"
     record: dict[str, Any] = {"iter": iteration, "vm_id": vm_name, "warmup": warmup}
-    vm: SmolVM | None = None
+    vm: Celesto | None = None
     log_path: Path | None = None
     try:
         started = time.perf_counter()
@@ -223,7 +229,7 @@ def _run_one(
             vm_name=vm_name,
             rootfs_source=rootfs_source,
         )
-        vm = SmolVM(config=config, ssh_key_path=ssh_key_path, comm_channel=transport)
+        vm = Celesto(config=config, ssh_key_path=ssh_key_path, comm_channel=transport)
         log_path = _vm_log_path(vm)
         record["host_create_ms"] = round((time.perf_counter() - started) * 1000, 1)
         record["create_ms"] = record["host_create_ms"]
@@ -438,8 +444,8 @@ def _run_snapshot_one(
         "snapshot_type": snapshot_type.value,
         "warmup": warmup,
     }
-    source_vm: SmolVM | None = None
-    restored_vm: SmolVM | None = None
+    source_vm: Celesto | None = None
+    restored_vm: Celesto | None = None
     source_log_path: Path | None = None
     restored_log_path: Path | None = None
     try:
@@ -449,7 +455,7 @@ def _run_snapshot_one(
             vm_name=vm_name,
             rootfs_source=rootfs_source,
         )
-        source_vm = SmolVM(config=config, ssh_key_path=ssh_key_path, comm_channel=transport)
+        source_vm = Celesto(config=config, ssh_key_path=ssh_key_path, comm_channel=transport)
         source_log_path = _vm_log_path(source_vm)
         record["snapshot_source_host_create_ms"] = round((time.perf_counter() - started) * 1000, 1)
         record["published_rootfs_path"] = str(published_rootfs)
@@ -485,7 +491,7 @@ def _run_snapshot_one(
         source_vm = None
 
         started = time.perf_counter()
-        restored_vm = SmolVM.from_snapshot(
+        restored_vm = Celesto.from_snapshot(
             snapshot_id,
             backend=backend,
             resume_vm=True,
@@ -717,7 +723,11 @@ def main() -> None:
         default="auto",
         help="Snapshot type for --include-snapshot. auto uses diff snapshots.",
     )
-    parser.add_argument("--output", type=Path, default=Path("/tmp/smolvm-ubuntu-transport.json"))
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Create a new report at this path (default: a unique private temporary file).",
+    )
     parser.add_argument("--json", action="store_true", help="Print the full JSON report.")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
@@ -735,20 +745,53 @@ def main() -> None:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(message)s",
     )
-    report = run_benchmark(
-        iterations=args.iterations,
-        warm_exec_runs=args.warm_exec_runs,
-        rootfs_source=args.rootfs_source,
-        variants=selected_variants,
-        include_snapshot=args.include_snapshot,
-        snapshot_type=args.snapshot_type,
-    )
-    payload = json.dumps(report, indent=2)
-    args.output.write_text(payload + "\n")
+    with ExitStack() as report_files:
+        output_path = args.output
+        report_file: IO[str] | None = None
+        if output_path is not None:
+            try:
+                # Reserve the report before starting computers. Exclusive creation
+                # rejects symlinks and hardlinks atomically.
+                report_file = report_files.enter_context(
+                    open(output_path, "x", opener=lambda path, flags: os.open(path, flags, 0o600))
+                )
+            except FileExistsError:
+                parser.error(
+                    f"Report already exists at '{output_path}'; choose a new --output path."
+                )
+            except OSError as exc:
+                parser.error(
+                    f"Could not write report at '{output_path}': {exc.strerror}; "
+                    "choose a writable --output path in an existing folder."
+                )
+        report = run_benchmark(
+            iterations=args.iterations,
+            warm_exec_runs=args.warm_exec_runs,
+            rootfs_source=args.rootfs_source,
+            variants=selected_variants,
+            include_snapshot=args.include_snapshot,
+            snapshot_type=args.snapshot_type,
+        )
+        payload = json.dumps(report, indent=2)
+        if report_file is None:
+            report_file = report_files.enter_context(
+                tempfile.NamedTemporaryFile(
+                    mode="w", prefix="celesto-ubuntu-transport-", suffix=".json", delete=False
+                )
+            )
+            output_path = Path(report_file.name)
+        try:
+            report_file.write(payload + "\n")
+            report_file.close()
+        except OSError as exc:
+            parser.error(
+                f"Could not write report at '{output_path}': {exc.strerror}; "
+                "choose a writable --output path in an existing folder."
+            )
     if args.json:
         print(payload)
     else:
-        print(f"Wrote {args.output}")
+        print(f"Wrote {output_path}")
         print(_format_variant_summary_table(report))
 
 

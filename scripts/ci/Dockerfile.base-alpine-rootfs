@@ -8,9 +8,8 @@
 #
 # Tradeoff: musl libc breaks upstream binaries that ship glibc-only prebuilts
 # (``@node-llama-cpp``, some ``manylinux2014`` Python wheels). Phase 1
-# restricts the Alpine variant to pure-JS presets (codex, claude-code, pi).
-# hermes (heavy ML wheels) and openclaw (node-llama-cpp prebuilts) stay
-# Ubuntu-only until those upstream gaps are closed — see issue #264.
+# restricts the Alpine variant to images without glibc-only dependencies —
+# see issue #264.
 
 FROM alpine:3.20
 
@@ -18,8 +17,10 @@ FROM alpine:3.20
 # Single RUN keeps everything in one layer. ``--no-cache`` is the apk
 # equivalent of apt's "clean + rm -rf /var/lib/apt/lists/*" — it skips
 # writing the package index to /var/cache/apk in the first place.
+# openssh-server 9.7_p1-r6 fixes the password bypass CVE-2026-123158. The floor
+# also stops Docker from reusing an older cached package layer.
 RUN apk add --no-cache \
-        openssh-server \
+        'openssh-server>=9.7_p1-r6' \
         openssh-keygen \
         openrc \
         iproute2 \
@@ -53,8 +54,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && rm -rf /root/.local /root/.cache
 
 # ── SSH hardening ───────────────────────────────────────────────
-# Host keys generated at first boot via /init (preset-init.sh runs
-# ``ssh-keygen -t ed25519`` if no host keys are present).
+# preset-init.sh generates a fresh host key in /run on each cold boot.
 RUN rm -f /etc/ssh/ssh_host_* \
     && mkdir -p /run/sshd /root/.ssh \
     && chmod 700 /root/.ssh \

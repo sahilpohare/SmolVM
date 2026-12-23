@@ -14,16 +14,16 @@ import platform
 import re
 import time
 
-from smolvm import SmolVM
-from smolvm.images.builder import ImageBuilder
-from smolvm.images.published import BASE_KERNELS, _kernel_format_for_vmm
-from smolvm.runtime.boot_profiles import (
+from celesto import Celesto
+from celesto.images.builder import ImageBuilder
+from celesto.images.published import BASE_KERNELS, _kernel_format_for_vmm
+from celesto.runtime.boot_profiles import (
     KernelBootProfile,
     get_boot_profile_spec,
     to_published_arch,
 )
-from smolvm.types import VMConfig
-from smolvm.vm import resolve_data_dir
+from celesto.types import VMConfig
+from celesto.vm import resolve_data_dir
 
 PROF = KernelBootProfile.MICROVM_DIRECT
 ARCH = platform.machine()
@@ -37,7 +37,7 @@ def build_image():
     kurl = BASE_KERNELS[to_published_arch(ARCH)].url_for(_kernel_format_for_vmm("qemu"))
     k, r = b.build_alpine_ssh(
         name="alpine-py-test",
-        ssh_password="smolvm",
+        ssh_password="celesto",
         rootfs_size_mb=512,
         kernel_profile=PROF,
         kernel_url=kurl,
@@ -84,8 +84,8 @@ def one(kernel, rootfs, *, channel, boot_args, tag) -> dict:
         t0 = time.perf_counter()
         kw = {"comm_channel": channel}
         if channel == "ssh":
-            kw["ssh_password"] = "smolvm"
-        vm = SmolVM(config=cfg, **kw)
+            kw["ssh_password"] = "celesto"
+        vm = Celesto(config=cfg, **kw)
         rec["create"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         vm.start()

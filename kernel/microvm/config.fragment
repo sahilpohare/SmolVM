@@ -1,4 +1,4 @@
-# SmolVM universal microvm kernel config fragment — common deltas.
+# Celesto universal microvm kernel config fragment — common deltas.
 #
 # Applied on top of `x86_64_defconfig` (x86) or `defconfig` (arm64) via
 # scripts/kconfig/merge_config.sh during build. Only the symbols that
@@ -39,6 +39,25 @@ CONFIG_NET=y                    # why: required for virtio-net + sshd
 CONFIG_INET=y                   # why: TCP/IP for SSH
 CONFIG_PACKET=y                 # why: AF_PACKET for some userspace tools
 
+# ── Containers inside the guest ─────────────────────────────────────
+# Celesto does not preinstall a container runtime. These are the built-in
+# kernel primitives that let a user install Docker later and use its default
+# cgroup-v2 resource controls and bridge networking. They must be =y because
+# this kernel deliberately ships without loadable modules.
+CONFIG_MEMCG=y                     # why: Docker memory accounting and --memory limits
+CONFIG_CGROUP_SCHED=y              # why: CPU controller scheduling support for Docker limits
+CONFIG_FAIR_GROUP_SCHED=y          # why: fair scheduling of container CPU groups
+CONFIG_CFS_BANDWIDTH=y             # why: cpu.max for docker run --cpus and Compose CPU limits
+CONFIG_BPF_SYSCALL=y               # why: required by cgroup-attached BPF programs
+CONFIG_CGROUP_BPF=y                # why: cgroup-v2 device access rules used by modern runtimes
+CONFIG_USER_NS=y                   # why: expose /proc/self/setgroups for runc's procfs safety check
+CONFIG_VETH=y                      # why: connect container network namespaces to a bridge
+CONFIG_BRIDGE=y                    # why: Docker's default docker0 network
+CONFIG_BRIDGE_NETFILTER=y          # why: filter/NAT traffic crossing container bridges
+CONFIG_DUMMY=y                     # why: virtual dummy links used by container networks
+CONFIG_MACVLAN=y                   # why: Docker macvlan networks
+CONFIG_IPVLAN=y                    # why: Docker ipvlan networks
+
 # ── Container networking inside the guest ───────────────────────────
 # Podman/Netavark on Ubuntu defaults to iptables-nft. Without nf_tables,
 # `iptables --version` prints "Protocol not supported" instead of a version,
@@ -54,6 +73,12 @@ CONFIG_NFT_NAT=y                # why: registers nft nat chains such as POSTROUT
 CONFIG_NFT_MASQ=y               # why: netavark emits MASQUERADE rules for bridge egress NAT
 CONFIG_NFT_COMPAT=y             # why: allows xtables matches such as `-m comment` via nft
 CONFIG_NETFILTER_XT_MATCH_COMMENT=y  # why: netavark marks its chains with `-m comment`
+CONFIG_NETFILTER_XT_MATCH_IPVS=y     # why: Docker's kernel compatibility check requires the IPVS match
+CONFIG_IP_VS=y                       # why: parent dependency for NETFILTER_XT_MATCH_IPVS
+CONFIG_IP_NF_RAW=y                   # why: Docker programs raw-table IPv4 rules
+CONFIG_IP6_NF_RAW=y                  # why: Docker programs raw-table IPv6 rules
+CONFIG_IP6_NF_NAT=y                  # why: IPv6 container network address translation
+CONFIG_IP6_NF_TARGET_MASQUERADE=y    # why: IPv6 egress from Docker bridge networks
 
 # ── vsock (host↔guest control channel) ──────────────────────────────
 # Both libkrun and Firecracker enable these; libkrun uses vsock for its
@@ -64,7 +89,7 @@ CONFIG_VSOCKETS=y               # why: AF_VSOCK socket family
 CONFIG_VIRTIO_VSOCKETS=y        # why: virtio transport for vsock
 
 # ── Workspace mounts (--mount / --writable-mounts) ───────────────────
-# `smolvm sandbox create --mount <host-dir>` shares a host directory into the
+# `celesto sandbox create --mount <host-dir>` shares a host directory into the
 # guest using virtio-9p (a paravirt filesystem that speaks the 9P2000.L
 # protocol over a virtio transport). For read-only host shares the guest
 # stacks overlayfs on top so writes inside the VM stay in a tmpfs upper
@@ -88,3 +113,11 @@ CONFIG_OVERLAY_FS=y             # why: writable scratch over a read-only share
 # Forces every config above to be `=y` (built into vmlinux). Removes the
 # need for an initrd to load drivers before mounting rootfs.
 # CONFIG_MODULES is not set
+
+# XFS is enabled only by the GitHub CI profile.
+# CONFIG_XFS_FS is not set
+
+# Linux 7.x gates legacy iptables raw/NAT behind these selectors.
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_IP_NF_IPTABLES_LEGACY=y
+CONFIG_IP6_NF_IPTABLES_LEGACY=y

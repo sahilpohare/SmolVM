@@ -17,11 +17,8 @@
 # preset-specific install script, unmount. The result is a self-contained
 # ext4 ready for zstd compression and upload.
 #
-# NOTE: openclaw uses its own builder (build_openclaw_rootfs) which bakes
-# in a custom init script, sidecars, and systemctl proxy. It's not layered
-# through this script. This script handles: codex, claude-code, hermes, pi,
-# and the bare "ubuntu" image (no preset install — just the finalized base
-# rootfs, used for `create --os ubuntu` on firecracker).
+# This script handles the bare "ubuntu" image (no extra install — just the
+# finalized base rootfs, used for `create --os ubuntu` on firecracker).
 #
 # Runs in CI on a matching-arch runner. Requires: chroot, mount (loop).
 set -euo pipefail
@@ -63,19 +60,6 @@ case "$OS" in
     ;;
 esac
 
-# Phase 1 of the Alpine rollout (#264) restricts which presets are eligible:
-# pure-JS presets only. hermes pulls musllinux-incompatible Python wheels
-# and openclaw pulls glibc-only @node-llama-cpp prebuilts.
-if [ "$OS" = "alpine" ]; then
-  case "$PRESET" in
-    codex|claude-code|pi) ;;
-    *)
-      echo "Preset '$PRESET' is not yet supported on Alpine (Phase 1 covers codex/claude-code/pi)." >&2
-      exit 1
-      ;;
-  esac
-fi
-
 mkdir -p "$OUT_DIR"
 ROOTFS="$OUT_DIR/${OUT_NAME}-rootfs.ext4"
 
@@ -100,7 +84,10 @@ cleanup() {
   umount "$MNT/dev" 2>/dev/null || true
   umount "$MNT/sys" 2>/dev/null || true
   umount "$MNT/proc" 2>/dev/null || true
-  umount "$MNT" 2>/dev/null || true
+  if ! umount "$MNT"; then
+    echo "Could not finish the $PRESET filesystem; refusing to publish it." >&2
+    exit 1
+  fi
   rmdir "$MNT" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -124,53 +111,6 @@ cp /etc/resolv.conf "$MNT/etc/resolv.conf" 2>/dev/null || true
 echo "==> Installing preset '$PRESET' ($OS)..."
 
 case "$PRESET" in
-  codex)
-    chroot "$MNT" "$SHELL_BIN" -c '
-      set -euo pipefail
-      npm install -g --silent @openai/codex
-      npm cache clean --force >/dev/null 2>&1 || true
-      rm -rf /root/.npm /root/.cache /tmp/*
-    '
-    ;;
-
-  claude-code)
-    chroot "$MNT" "$SHELL_BIN" -c '
-      set -euo pipefail
-      npm install -g --silent @anthropic-ai/claude-code
-      npm cache clean --force >/dev/null 2>&1 || true
-      rm -rf /root/.npm /root/.cache /tmp/*
-    '
-    ;;
-
-  hermes)
-    # Ubuntu-only — gated above, but keep the install body here so a
-    # future Alpine-compatible spike can flip the gate without rewriting.
-    chroot "$MNT" "$SHELL_BIN" -c '
-      set -euo pipefail
-      if [ ! -d /opt/hermes-agent ]; then
-        git clone --depth 1 https://github.com/NousResearch/hermes-agent.git /opt/hermes-agent
-      fi
-      cd /opt/hermes-agent
-      uv venv
-      uv pip install -e ".[all]" || uv pip install -e .
-      ln -sf /opt/hermes-agent/.venv/bin/hermes /usr/local/bin/hermes
-      # uv keeps a wheel cache (~/.cache/uv) — gigabytes for "[all]" extras.
-      uv cache clean >/dev/null 2>&1 || true
-      # .git is dead weight for a non-developing install.
-      rm -rf /opt/hermes-agent/.git
-      rm -rf /root/.cache /tmp/*
-    '
-    ;;
-
-  pi)
-    chroot "$MNT" "$SHELL_BIN" -c '
-      set -euo pipefail
-      npm install -g --silent @mariozechner/pi-coding-agent
-      npm cache clean --force >/dev/null 2>&1 || true
-      rm -rf /root/.npm /root/.cache /tmp/*
-    '
-    ;;
-
   ubuntu)
     # Bare Ubuntu image: nothing to install on top of the base rootfs. The
     # shared finalize below (install /init + bake the guest agent) is all it
@@ -185,23 +125,23 @@ case "$PRESET" in
     ;;
 esac
 
-# Bake the SmolVM PID 1 init script. CLI boot args (init=/init +
-# smolvm.authorized_key_b64=<base64>) are read by this script to install
+# Bake the Celesto PID 1 init script. CLI boot args (init=/init +
+# celesto.authorized_key_b64=<base64>) are read by this script to install
 # the launching user's pubkey into /root/.ssh/authorized_keys at boot.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 install -m 0755 "$SCRIPT_DIR/preset-init.sh" "$MNT/init"
 
-# Bake the SmolVM Rust guest agent (vsock control plane) into every published
+# Bake the Celesto Rust guest agent (vsock control plane) into every published
 # image. preset-init.sh launches it before sshd, so the host can drive the
 # guest over vsock. Keep the guest path in sync with
-# src/smolvm/images/builder.py.
-GUEST_AGENT_BINARY="${SMOLVM_GUEST_AGENT_BINARY:-$SCRIPT_DIR/../../target/$GUEST_AGENT_TARGET/release/smolvm-guest-agent}"
+# src/celesto/images/builder.py.
+GUEST_AGENT_BINARY="${CELESTO_GUEST_AGENT_BINARY:-$SCRIPT_DIR/../../target/$GUEST_AGENT_TARGET/release/celesto-guest-agent}"
 if [ ! -x "$GUEST_AGENT_BINARY" ]; then
   echo "Rust guest agent binary not found: $GUEST_AGENT_BINARY" >&2
-  echo "Build it first: cargo build --release --target $GUEST_AGENT_TARGET -p smolvm-guest-agent" >&2
+  echo "Build it first: cargo build --release --target $GUEST_AGENT_TARGET -p celesto-guest-agent" >&2
   exit 1
 fi
-install -D -m 0755 "$GUEST_AGENT_BINARY" "$MNT/usr/local/bin/smolvm-guest-agent"
+install -D -m 0755 "$GUEST_AGENT_BINARY" "$MNT/usr/local/bin/celesto-guest-agent"
 
 # Restore (or remove) /etc/resolv.conf so the runner's DNS doesn't leak
 # into the published rootfs. The init script writes 8.8.8.8 / 8.8.4.4 at
@@ -213,4 +153,5 @@ else
   rm -f "$MNT/etc/resolv.conf"
 fi
 
+sync "$ROOTFS"
 echo "==> Preset rootfs: $ROOTFS ($(du -sh "$ROOTFS" | cut -f1))"

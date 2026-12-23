@@ -3,14 +3,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "smolvm"
-version = "0.0.30a0"
-description = "Open-source AI sandbox infrastructure with unified API for VMMs -- Firecracker, QEMU and libkrun."
+name = "celesto"
+version = "0.1.18"
+description = "Sandbox for computer-using agents with a unified API for VMMs — Firecracker, QEMU, and libkrun."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [
-    { name = "Celesto AI", email = "hello@celesto.ai" }
+    { name = "Celesto AI", email = "oss@celesto.ai" }
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -27,60 +27,78 @@ classifiers = [
     "Topic :: System :: Emulators",
 ]
 dependencies = [
+    "attrs>=23.2",
+    "httpx>=0.27,<0.30",
+    "python-dateutil>=2.8",
+    "typing-extensions>=4.16.0",
+    "websockets>=14.0",
     "click>=8.0",
-    "smolvm-core~=2026.6.24",
+    "celesto-core~=2026.10.25",
     "paramiko>=3.0",
     "pycdlib>=1.14.0",
     "pydantic>=2.0",
     "rich>=13.0",
-    "requests>=2.28",
+    "requests>=2.34.2",
     # Decompresses zstd-compressed published images (downloaded via
     # ensure_published_image). Pure C extension, ~200 KB wheel, no system deps.
     "zstandard>=0.22",
 ]
 
+[project.urls]
+Homepage = "https://celesto.ai"
+Documentation = "https://docs.celesto.ai"
+Repository = "https://github.com/CelestoAI/celesto"
+Issues = "https://github.com/CelestoAI/celesto/issues"
+Changelog = "https://github.com/CelestoAI/celesto/releases"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
-    "pytest-asyncio>=0.21",
+    "pytest-asyncio>=1.4.0",
     "pytest-cov>=4.0",
     "ruff>=0.15.0",
-    "mypy>=1.0",
-    "pre-commit>=4.2.0",
+    "mypy>=2.3.1",
+    "types-paramiko",
+    "types-requests",
+    "pre-commit>=4.6.2",
 ]
 s3 = [
-    "boto3>=1.26",
+    "boto3>=1.43.96",
     "python-dotenv>=1.0",
 ]
 dashboard = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.34.0",
-    "websockets>=14.0",
+]
+server = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
 ]
 all = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.34.0",
-    "websockets>=14.0",
 ]
 
 [project.scripts]
-smolvm = "smolvm.cli.main:main"
+celesto = "celesto.cli.main:main"
+celesto-bazel-credential-helper = "celesto.cli.bazel:credential_helper_main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/smolvm"]
+packages = ["src/celesto", "src/_celesto_cloud_api"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"scripts/system-setup.sh" = "smolvm/_setup_assets/system-setup.sh"
-"scripts/system-setup-macos.sh" = "smolvm/_setup_assets/system-setup-macos.sh"
-"scripts/internal/install-firecracker.sh" = "smolvm/_setup_assets/internal/install-firecracker.sh"
-"scripts/internal/configure-runtime-sudoers.sh" = "smolvm/_setup_assets/internal/configure-runtime-sudoers.sh"
-"scripts/internal/image-build-loopfs.sh" = "smolvm/_setup_assets/internal/image-build-loopfs.sh"
-"THIRD_PARTY_NOTICES.md" = "smolvm/THIRD_PARTY_NOTICES.md"
+"scripts/system-setup.sh" = "celesto/_setup_assets/system-setup.sh"
+"scripts/system-setup-macos.sh" = "celesto/_setup_assets/system-setup-macos.sh"
+"scripts/internal/install-firecracker.sh" = "celesto/_setup_assets/internal/install-firecracker.sh"
+"scripts/internal/configure-runtime-sudoers.sh" = "celesto/_setup_assets/internal/configure-runtime-sudoers.sh"
+"scripts/internal/image-build-loopfs.sh" = "celesto/_setup_assets/internal/image-build-loopfs.sh"
+"THIRD_PARTY_NOTICES.md" = "celesto/THIRD_PARTY_NOTICES.md"
 
 [tool.hatch.build]
-exclude = ["/ui", "/smolvm-core"]
+exclude = ["/ui", "/celesto-core"]
 
 [tool.ruff]
+extend-exclude = ["src/_celesto_cloud_api"]
 target-version = "py311"
 line-length = 100
 
@@ -92,15 +110,16 @@ ignore = ["UP042"]
 
 [tool.mypy]
 python_version = "3.11"
+mypy_path = ["$MYPY_CONFIG_FILE_DIR/src", "$MYPY_CONFIG_FILE_DIR/celesto-core/python"]
 strict = true
 warn_return_any = true
 warn_unused_ignores = true
 
 [tool.uv.sources]
-smolvm-core = { workspace = true }
+celesto-core = { workspace = true }
 
 [tool.uv.workspace]
-members = ["smolvm-core"]
+members = ["celesto-core"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

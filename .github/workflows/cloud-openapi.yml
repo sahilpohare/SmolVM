@@ -1,0 +1,65 @@
+name: Celesto cloud Python client sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "openapi/cloud.json"
+      - "openapi/python-client.yaml"
+      - "scripts/generate_cloud_client.sh"
+      - "src/_celesto_cloud_api/**"
+      - "tests/test_generated_cloud_client.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/cloud-openapi.yml"
+  pull_request:
+    paths:
+      - "openapi/cloud.json"
+      - "openapi/python-client.yaml"
+      - "scripts/generate_cloud_client.sh"
+      - "src/_celesto_cloud_api/**"
+      - "tests/test_generated_cloud_client.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/cloud-openapi.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: Cloud client drift and contracts
+    runs-on: celesto-standard
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39
+
+      - name: Regenerate the cloud Python client
+        run: bash scripts/generate_cloud_client.sh
+
+      - name: Fail if the committed client is stale
+        run: |
+          if [[ -n "$(git status --porcelain --untracked-files=all -- src/_celesto_cloud_api)" ]]; then
+            git diff --stat -- src/_celesto_cloud_api
+            git ls-files --others --exclude-standard -- src/_celesto_cloud_api
+            echo "::error::Cloud Python client is out of date. Run 'bash scripts/generate_cloud_client.sh' and commit the result."
+            exit 1
+          fi
+
+      - name: Install generated client test dependencies
+        run: uv sync --extra dev --no-install-workspace --python 3.13
+
+      - name: Run generated client tests
+        env:
+          PYTHONPATH: src
+        run: uv run --no-sync pytest tests/test_generated_cloud_client.py

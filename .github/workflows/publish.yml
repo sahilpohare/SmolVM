@@ -1,16 +1,17 @@
-name: Publish smolvm
+name: Publish celesto
 
 on:
   push:
     tags:
       - "v*.*.*"
+      - "celesto-v*.*.*"
 
 permissions:
   contents: read
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     permissions:
       id-token: write
     steps:
@@ -35,37 +36,37 @@ jobs:
           data = tomllib.loads(Path("pyproject.toml").read_text())
           version = data["project"]["version"]
           tag = os.environ["GITHUB_REF_NAME"]
-          expected_tag = f"v{version}"
-          if tag != expected_tag:
+          expected_tags = (f"v{version}", f"celesto-v{version}")
+          if tag not in expected_tags:
               raise SystemExit(
                   f"Release tag {tag!r} does not match pyproject version {version!r}. "
-                  f"Expected {expected_tag!r}."
+                  f"Expected one of {expected_tags!r}."
               )
 
-          # Find the smolvm-core dependency line. We no longer require the
-          # core version to match smolvm's own version: smolvm 0.0.10 may
-          # depend on smolvm-core 0.0.9, and that's intentional.
+          # Find the celesto-core dependency line. We no longer require the
+          # core version to match celesto's own version: celesto 0.0.15a0 may
+          # depend on celesto-core 0.0.9, and that's intentional.
           dependencies = data["project"]["dependencies"]
           core_dep = next(
-              (d for d in dependencies if re.match(r"^smolvm-core(\s|[<>=!~]|$)", d)),
+              (d for d in dependencies if re.match(r"^celesto-core(\s|[<>=!~]|$)", d)),
               None,
           )
           if core_dep is None:
               raise SystemExit(
-                  "pyproject.toml must declare a smolvm-core dependency before publishing smolvm."
+                  "pyproject.toml must declare a celesto-core dependency before publishing celesto."
               )
 
           # Extract a concrete version to verify against PyPI. Works for
-          # `smolvm-core==X.Y.Z`, `smolvm-core>=X.Y.Z,<0.1.0`, etc. — we
+          # `celesto-core==X.Y.Z`, `celesto-core>=X.Y.Z,<0.1.0`, etc. — we
           # check the first version string we find in the constraint.
           version_match = re.search(r"(\d+\.\d+\.\d+(?:[a-zA-Z0-9.\-]*)?)", core_dep)
           if version_match is None:
               raise SystemExit(
-                  f"Could not extract a smolvm-core version from {core_dep!r}."
+                  f"Could not extract a celesto-core version from {core_dep!r}."
               )
           core_version = version_match.group(1)
 
-          url = f"https://pypi.org/pypi/smolvm-core/{core_version}/json"
+          url = f"https://pypi.org/pypi/celesto-core/{core_version}/json"
           try:
               with urllib.request.urlopen(url) as response:
                   if response.status != 200:
@@ -75,20 +76,80 @@ jobs:
           except urllib.error.HTTPError as exc:
               if exc.code == 404:
                   raise SystemExit(
-                      f"smolvm-core {core_version} is not on PyPI yet. "
+                      f"celesto-core {core_version} is not on PyPI yet. "
                       f"Publish tag core-v{core_version} first."
                   ) from exc
               raise
 
           print(
-              f"Release preflight OK: smolvm {version} depends on {core_dep!r}; "
-              f"smolvm-core {core_version} is available on PyPI."
+              f"Release preflight OK: celesto {version} depends on {core_dep!r}; "
+              f"celesto-core {core_version} is available on PyPI."
           )
           PY
+
+      - name: Verify published guest-agent binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/check_guest_agent_release.py
 
       - name: Build package
         run: uv build
 
-      - uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
+
+      - name: Verify PyPI installer index
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import time
+          import tomllib
+          import urllib.request
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          filenames = (
+              f"celesto-{version}-py3-none-any.whl",
+              f"celesto-{version}.tar.gz",
+          )
+          expected = {
+              name: hashlib.sha256((Path("dist") / name).read_bytes()).hexdigest()
+              for name in filenames
+          }
+
+          url = "https://pypi.org/simple/celesto/"
+          for attempt in range(1, 41):
+              request = urllib.request.Request(
+                  url,
+                  headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      index = json.load(response)
+                  files = {file["filename"]: file for file in index["files"]}
+                  missing = [
+                      name
+                      for name, digest in expected.items()
+                      if files.get(name, {}).get("hashes", {}).get("sha256") != digest
+                  ]
+              except (OSError, ValueError, KeyError) as exc:
+                  missing = list(expected)
+                  print(f"PyPI index request failed: {exc}", flush=True)
+
+              if not missing:
+                  print(f"PyPI installer index lists all {len(expected)} uploaded files.")
+                  break
+              print(
+                  f"PyPI installer index is missing {missing} "
+                  f"(attempt {attempt}/40).",
+                  flush=True,
+              )
+              if attempt == 40:
+                  raise SystemExit(
+                      "PyPI accepted the upload but its installer index is still stale; "
+                      "users cannot install this release by version yet."
+                  )
+              time.sleep(30)
+          PY

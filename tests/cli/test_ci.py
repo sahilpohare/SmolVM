@@ -1,0 +1,1390 @@
+"""`celesto ci` reads Celesto CI from the terminal, through the real client and HTTP.
+
+Each test logs in with stored credentials that point at a local stub of the
+backend's CI routes, then runs the command as a user would. The stub records
+every request, so the tests also check what the CLI asks the backend for.
+
+Ways it can go wrong, each covered below:
+- A command calls the wrong route, drops the API key, or sends wrong filters.
+- Human output hides a field or `--json` breaks the standard envelope.
+- An error from the backend becomes a traceback or a message without a recovery command.
+- Terminal output overflows, hides a job ID/status, or interprets names as markup.
+- Styling wraps or alters raw log lines, or contaminates JSON with terminal codes.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from click.testing import CliRunner
+from rich.cells import cell_len
+from rich.text import Text
+
+from celesto.cli import _credentials, ci
+from celesto.cli.commands.app import build_cli
+from celesto.cli.main import main
+
+RUNNERS = {
+    "runners": [
+        {
+            "label": "celesto-micro",
+            "size": "micro",
+            "vcpus": 1,
+            # Legacy allocations deliberately differ from the explicit decimal sizes.
+            "ram_gb": 2,
+            "ram_mb": 1792,
+            "disk_size_gb": 20,
+            "disk_size_mb": 18432,
+        },
+        {
+            "label": "celesto-large",
+            "size": "large",
+            "vcpus": 4,
+            "ram_gb": 16,
+            "ram_mb": 15259,
+            "disk_size_gb": 60,
+            "disk_size_mb": 57221,
+        },
+        {"label": "celesto-xl", "size": "xl", "vcpus": 8, "ram_mb": 32768, "disk_size_mb": 102400},
+    ]
+}
+
+
+class Backend:
+    """A stub of the backend's CI routes: canned answers, recorded requests."""
+
+    def __init__(self) -> None:
+        self.routes: dict[str, tuple[int, Any]] = {}
+        self.requests: list[dict[str, Any]] = []
+        self.silent: set[str] = set()  # paths that accept a request and never answer
+        self.closing = threading.Event()
+        self.url = ""
+
+    def serve(self, path: str, body: Any, status: int = 200) -> None:
+        self.routes[path] = (status, body)
+
+
+@pytest.fixture
+def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend]:
+    stub = Backend()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - http.server's handler name
+            parts = urlsplit(self.path)
+            stub.requests.append(
+                {
+                    "path": parts.path,
+                    "query": {key: values[-1] for key, values in parse_qs(parts.query).items()},
+                    "authorization": self.headers.get("Authorization"),
+                }
+            )
+            if parts.path in stub.silent:
+                stub.closing.wait(10)  # bounded, so a client without a limit fails, not hangs
+                return
+            status, body = stub.routes.get(parts.path, (404, {"detail": "Not Found"}))
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server's name
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    stub.url = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.delenv("CELESTO_API_KEY", raising=False)
+    monkeypatch.setattr(_credentials, "CREDENTIALS_PATH", tmp_path / "credentials")
+    _credentials.write_credentials(
+        api_key="cel_test_key", email="ci@example.invalid", base_url=stub.url
+    )
+    try:
+        yield stub
+    finally:
+        stub.closing.set()
+        server.shutdown()
+        server.server_close()
+
+
+@dataclass
+class Ran:
+    exit_code: int
+    output: str
+
+
+Runner = Callable[..., Ran]
+
+
+@pytest.fixture
+def run(capsys: pytest.CaptureFixture[str]) -> Runner:
+    """Run `celesto ci ...` through the CLI entry point, as the installed command does."""
+
+    def invoke(*args: str) -> Ran:
+        capsys.readouterr()
+        code = main(["ci", *args])
+        return Ran(code, capsys.readouterr().out)
+
+    return invoke
+
+
+def test_runners_list_prints_each_size(backend: Backend, run: Runner) -> None:
+    backend.serve("/v1/integrations/github/actions/runners", RUNNERS)
+    result = run("runners", "list")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0].split() == ["LABEL", "VCPU", "RAM", "DISK"]
+    assert lines[1].split() == ["celesto-micro", "1", "2", "GB", "20", "GB"]
+    assert lines[2].split() == ["celesto-large", "4", "16", "GB", "60", "GB"]
+    assert lines[3].split() == ["celesto-xl", "8", "34.36", "GB", "107.37", "GB"]
+    assert backend.requests == [
+        {
+            "path": "/v1/integrations/github/actions/runners",
+            "query": {},
+            "authorization": "Bearer cel_test_key",
+        }
+    ]
+
+
+def test_runners_list_json_uses_the_standard_envelope(backend: Backend, run: Runner) -> None:
+    backend.serve("/v1/integrations/github/actions/runners", RUNNERS)
+    result = run("runners", "list", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "ok": True,
+        "command": "ci.runners.list",
+        "exit_code": 0,
+        "data": RUNNERS,
+        "error": None,
+    }
+
+
+JOBS_PAGE = "/v1/integrations/github/actions/jobs/page"
+
+
+def _job(job_id: int, status: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "status": status,
+        "repository": "acme/api",
+        "workflow_name": "tests",
+        "job_name": "pytest",
+        "head_branch": "main",
+        "created_at": "2026-11-03T10:00:00Z",
+        **extra,
+    }
+
+
+def _page(items: list[dict[str, Any]], total: int) -> dict[str, Any]:
+    return {"items": items, "total": total, "page": 0, "page_size": 20, "counts": {}}
+
+
+@pytest.mark.parametrize("force_color", [False, True])
+def test_jobs_list_sends_filters_and_prints_each_job(
+    backend: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    force_color: bool,
+) -> None:
+    # Redirected lists must keep every field even when color is forced.
+    assert not sys.stdout.isatty()
+    if force_color:
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR")
+    monkeypatch.setenv("COLUMNS", "60")
+    backend.serve(
+        JOBS_PAGE,
+        _page(
+            [
+                _job(
+                    812,
+                    "failure",
+                    workflow_name="integration-tests-across-all-supported-platforms",
+                    job_name="pytest-with-production-configuration",
+                    head_branch="fix/a-very-long-branch-name",
+                ),
+                _job(811, "failure"),
+            ],
+            total=2,
+        ),
+    )
+    result = run(
+        "jobs",
+        "list",
+        "--status",
+        "failed",
+        "--repo",
+        "acme/api",
+        "--workflow",
+        "tests",
+        "--search",
+        "fix login",
+        "--limit",
+        "5",
+    )
+    (tmp_path / "jobs-piped.txt").write_text(result.output)
+    assert result.exit_code == 0, result.output
+    assert backend.requests[0]["query"] == {
+        "tab": "failed",
+        "q": "fix login",
+        "repository": "acme/api",
+        "workflow": "tests",
+        "page": "0",
+        "page_size": "5",
+    }
+    lines = Text.from_ansi(result.output).plain.splitlines()
+    assert lines[0].split() == [
+        "ID",
+        "STATUS",
+        "REPOSITORY",
+        "WORKFLOW",
+        "JOB",
+        "BRANCH",
+        "CREATED",
+    ]
+    assert lines[1].split() == [
+        "812",
+        "failure",
+        "acme/api",
+        "integration-tests-across-all-supported-platforms",
+        "pytest-with-production-configuration",
+        "fix/a-very-long-branch-name",
+        "2026-11-03T10:00:00Z",
+    ]
+    assert len(lines) == 3
+
+
+def test_jobs_list_maps_every_status_name(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, _page([], total=0))
+    for name, tab in (
+        ("in-progress", "in_progress"),
+        ("needs-action", "needs_action"),
+        ("completed", "completed"),
+        ("passed", "passed"),
+    ):
+        assert run("jobs", "list", "--status", name).exit_code == 0
+        assert backend.requests[-1]["query"]["tab"] == tab
+    assert run("jobs", "list").exit_code == 0
+    assert backend.requests[-1]["query"]["tab"] == "all"
+
+
+@pytest.mark.parametrize(
+    ("width", "no_color"), [(60, False), (80, False), (120, False), (80, True)]
+)
+def test_terminal_jobs_are_scannable_and_point_to_details_and_logs(
+    backend: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    width: int,
+    no_color: bool,
+) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    if not no_color:
+        monkeypatch.delenv("NO_COLOR")
+    monkeypatch.setenv("COLUMNS", str(width))
+    backend.serve(
+        JOBS_PAGE,
+        _page(
+            [
+                _job(
+                    12345678901,
+                    "setup_failed",
+                    repository="acme/a-repository-with-a-long-name",
+                    workflow_name="Integration tests across all supported platforms",
+                    job_name="pytest [linux] with the production configuration",
+                    head_branch="fix/a-long-branch-name",
+                ),
+                _job(812, "success", job_name="[linux]"),
+            ],
+            total=2,
+        ),
+    )
+    result = run("jobs", "list")
+    (tmp_path / f"jobs-{width}.ansi").write_text(result.output)
+    plain = Text.from_ansi(result.output).plain
+    assert result.exit_code == 0, plain
+    assert all(cell_len(line) <= width for line in plain.splitlines()), plain
+    assert "12345678901" in plain.splitlines()[1] and "setup_failed" in plain.splitlines()[1]
+    assert "[linux]" in plain
+    assert "celesto ci jobs show 12345678901" in plain
+    assert "celesto ci logs 12345678901" in plain
+    assert "ID" in plain.splitlines()[0]
+    if not no_color:
+        assert "\x1b[" in result.output
+
+
+def test_jobs_list_says_when_more_jobs_exist(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, _page([_job(812, "success")], total=40))
+    result = run("jobs", "list", "--limit", "1")
+    assert result.exit_code == 0, result.output
+    assert (
+        "Showing 1 of 40 jobs. Run 'celesto ci jobs list --limit 100' to see more." in result.output
+    )
+
+
+def test_jobs_list_with_no_jobs_says_so(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, _page([], total=0))
+    result = run("jobs", "list", "--status", "failed")
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "No CI jobs match."
+
+
+@pytest.mark.parametrize("limit", ["0", "101"])
+def test_jobs_list_rejects_a_limit_outside_1_to_100(backend: Backend, limit: str) -> None:
+    result = CliRunner().invoke(build_cli(), ["ci", "jobs", "list", "--limit", limit])
+    assert result.exit_code == 2
+    assert "--limit" in result.output and "1<=x<=100" in result.output
+    assert backend.requests == []
+
+
+def test_jobs_list_has_no_more_jobs_line_when_all_are_shown(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, _page([_job(812, "success")], total=1))
+    result = run("jobs", "list")
+    assert "Showing" not in result.output
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_jobs_list_json_returns_jobs_and_total(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch, terminal: bool
+) -> None:
+    if terminal:
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR")
+    job = _job(812, "failure")
+    backend.serve(JOBS_PAGE, _page([job], total=1))
+    result = run("jobs", "list", "--json")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["command"] == "ci.jobs.list"
+    assert payload["data"] == {"jobs": [job], "total": 1}
+    assert "\x1b" not in result.output
+
+
+DETAIL = _job(
+    812,
+    "failure",
+    status_message="The job failed.",
+    head_sha="abc1234",
+    size_id="standard",
+    execution_started_at="2026-11-03T10:00:05Z",
+    execution_completed_at="2026-11-03T10:02:05Z",
+    github_job_url="https://github.com/acme/api/actions/runs/9/job/812",
+)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_jobs_show_prints_the_job(
+    backend: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    terminal: bool,
+) -> None:
+    if terminal:
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR")
+    backend.serve(
+        "/v1/integrations/github/actions/jobs/812", {**DETAIL, "job_name": "pytest [linux]"}
+    )
+    result = run("jobs", "show", "812")
+    (tmp_path / "job-show.ansi").write_text(result.output)
+    assert result.exit_code == 0, result.output
+    expected = [
+        "Job:         812",
+        "Status:      failure (The job failed.)",
+        "Repository:  acme/api",
+        "Workflow:    tests",
+        "Job name:    pytest [linux]",
+        "Branch:      main",
+        "Commit:      abc1234",
+        "Machine:     standard",
+        "Created:     2026-11-03T10:00:00Z",
+        "Started:     2026-11-03T10:00:05Z",
+        "Finished:    2026-11-03T10:02:05Z",
+        "GitHub:      https://github.com/acme/api/actions/runs/9/job/812",
+    ]
+    if terminal:
+        expected.append("Logs: celesto ci logs 812")
+    assert Text.from_ansi(result.output).plain.splitlines() == expected
+    assert backend.requests[0]["path"] == "/v1/integrations/github/actions/jobs/812"
+
+
+def test_jobs_show_json_returns_the_backend_fields(backend: Backend, run: Runner) -> None:
+    backend.serve("/v1/integrations/github/actions/jobs/812", DETAIL)
+    result = run("jobs", "show", "812", "--json")
+    assert json.loads(result.output)["data"] == DETAIL
+
+
+def test_jobs_show_unknown_job_names_the_recovery_command(backend: Backend, run: Runner) -> None:
+    result = run("jobs", "show", "999", "--json")
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"] == {
+        "code": "ci_job_not_found",
+        "message": "CI job 999 was not found. Run 'celesto ci jobs list' to see your jobs.",
+    }
+
+
+JOB_812 = "/v1/integrations/github/actions/jobs/812"
+STEPS = {
+    "steps": [
+        {"number": 1, "name": "Set up job", "status": "completed", "conclusion": "success"},
+        {"number": 4, "name": "Run tests", "status": "completed", "conclusion": "failure"},
+    ]
+}
+
+
+def _lines(*texts: str) -> list[dict[str, str]]:
+    return [{"at": "2026-11-03T10:00:00Z", "text": text} for text in texts]
+
+
+@pytest.fixture
+def finished_job(backend: Backend) -> Backend:
+    # `status` is Celesto's word and can lag; only GitHub's `native_status` says it finished.
+    backend.serve(JOB_812, _job(812, "running", native_status="completed"))
+    backend.serve(f"{JOB_812}/steps", STEPS)
+    backend.serve(f"{JOB_812}/steps/1/log", {"lines": _lines("Runner ready"), "truncated": False})
+    backend.serve(
+        f"{JOB_812}/steps/4/log",
+        {"lines": _lines("collected 3 items", "FAILED test_login"), "truncated": True},
+    )
+    return backend
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_logs_prints_every_step_in_order(
+    finished_job: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    terminal: bool,
+) -> None:
+    if terminal:
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR")
+        monkeypatch.setenv("COLUMNS", "60")
+    raw_line = "[red] literal log [/red] https://example.com/" + "x" * 160
+    finished_job.serve(
+        f"{JOB_812}/steps/1/log", {"lines": _lines("Runner ready", raw_line), "truncated": False}
+    )
+    result = run("logs", "812")
+    (tmp_path / "logs.ansi").write_text(result.output)
+    assert result.exit_code == 0, result.output
+    assert raw_line + "\n" in result.output
+    assert Text.from_ansi(result.output).plain.splitlines() == [
+        "── Step 1: Set up job (success) ──",
+        "Runner ready",
+        raw_line,
+        "── Step 4: Run tests (failure) ──",
+        "Only the last 5,000 lines of this step are shown.",
+        "collected 3 items",
+        "FAILED test_login",
+    ]
+
+
+def test_logs_step_prints_one_step(finished_job: Backend, run: Runner) -> None:
+    result = run("logs", "812", "--step", "4")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "── Step 4: Run tests (failure) ──"
+    assert "Runner ready" not in result.output
+    assert "FAILED test_login" in result.output
+    paths = [request["path"] for request in finished_job.requests]
+    assert f"{JOB_812}/steps/4/log" in paths
+    assert f"{JOB_812}/steps/1/log" not in paths
+
+
+def test_logs_unknown_step_names_the_recovery_command(finished_job: Backend, run: Runner) -> None:
+    result = run("logs", "812", "--step", "9", "--json")
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"] == {
+        "code": "ci_step_not_found",
+        "message": "Job 812 has no step 9. Run 'celesto ci logs 812' to see all steps.",
+    }
+
+
+def test_logs_json_returns_each_step_with_its_lines(finished_job: Backend, run: Runner) -> None:
+    result = run("logs", "812", "--json")
+    payload = json.loads(result.output)
+    assert payload["command"] == "ci.logs"
+    assert payload["data"]["job_id"] == 812
+    assert payload["data"]["warnings"] == []
+    assert [
+        (step["number"], step["name"], step["conclusion"], step["truncated"])
+        for step in payload["data"]["steps"]
+    ] == [(1, "Set up job", "success", False), (4, "Run tests", "failure", True)]
+    assert payload["data"]["steps"][1]["lines"] == _lines("collected 3 items", "FAILED test_login")
+
+
+def test_logs_unknown_job_names_the_recovery_command(backend: Backend, run: Runner) -> None:
+    result = run("logs", "999", "--json")
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"]["message"] == (
+        "CI job 999 was not found. Run 'celesto ci jobs list' to see your jobs."
+    )
+
+
+RUNNING_NOTE = (
+    "Job 812 is still running, so its log may be incomplete. "
+    "Run 'celesto ci logs 812' again when it finishes."
+)
+
+
+@pytest.fixture
+def running_job(backend: Backend) -> Backend:
+    # Celesto gave up on setup, but GitHub reports the job unfinished; the note follows GitHub.
+    backend.serve(JOB_812, _job(812, "setup_failed", native_status="in_progress"))
+    backend.serve(
+        f"{JOB_812}/steps",
+        {
+            "steps": [
+                {"number": 1, "name": "Set up job", "status": "in_progress", "conclusion": None}
+            ]
+        },
+    )
+    backend.serve(f"{JOB_812}/steps/1/log", {"lines": [], "truncated": False})
+    return backend
+
+
+def test_logs_of_a_running_job_add_a_note(
+    running_job: Backend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    capsys.readouterr()
+    code = main(["ci", "logs", "812"])
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out.splitlines() == ["── Step 1: Set up job (in_progress) ──"]
+    assert RUNNING_NOTE in " ".join(err.split())
+
+
+def test_logs_of_a_running_job_warn_in_json(running_job: Backend, run: Runner) -> None:
+    result = run("logs", "812", "--json")
+    assert result.exit_code == 0
+    assert json.loads(result.output)["data"]["warnings"] == [RUNNING_NOTE]
+
+
+NAMED_KEY_REFUSAL = {
+    "detail": {
+        "error_code": "api_key_endpoint_not_allowed",
+        "message": "This API key cannot access this endpoint; use the dashboard's default API key.",
+    }
+}
+NAMED_KEY_MESSAGE = (
+    "This API key can't read CI jobs. "
+    "Run 'celesto auth login' with your dashboard's default API key."
+)
+
+
+@pytest.mark.parametrize(
+    ("args", "route"),
+    [
+        (("jobs", "list"), JOBS_PAGE),
+        (("jobs", "show", "812"), JOB_812),
+        (("logs", "812"), JOB_812),
+        (("runners", "list"), "/v1/integrations/github/actions/runners"),
+    ],
+)
+def test_named_key_gets_the_recovery_message_in_json(
+    backend: Backend, run: Runner, args: tuple[str, ...], route: str
+) -> None:
+    backend.serve(route, NAMED_KEY_REFUSAL, status=403)
+    result = run(*args, "--json")
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"] == {
+        "code": "api_key_endpoint_not_allowed",
+        "message": NAMED_KEY_MESSAGE,
+    }
+
+
+def test_named_key_gets_the_recovery_message_for_people(
+    backend: Backend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend.serve("/v1/integrations/github/actions/runners", NAMED_KEY_REFUSAL, status=403)
+    capsys.readouterr()
+    code = main(["ci", "runners", "list"])
+    assert code == 1
+    assert NAMED_KEY_MESSAGE in " ".join(capsys.readouterr().err.replace("│", " ").split())
+
+
+def _error(result: Ran) -> dict[str, Any]:
+    assert result.exit_code == 1, result.output
+    error: dict[str, Any] = json.loads(result.output)["error"]
+    return error
+
+
+def test_missing_login_says_to_log_in(backend: Backend, run: Runner) -> None:
+    _credentials.CREDENTIALS_PATH.unlink()
+    assert _error(run("runners", "list", "--json")) == {
+        "code": "not_logged_in",
+        "message": "Your Celesto login is missing or invalid. Run 'celesto auth login'.",
+    }
+    assert backend.requests == []
+
+
+def test_unreadable_login_says_to_log_in(backend: Backend, run: Runner) -> None:
+    _credentials.CREDENTIALS_PATH.write_text(
+        json.dumps({"api_key": "cel_test_key", "email": "ci@example.invalid", "base_url": 7})
+    )
+    assert _error(run("runners", "list", "--json")) == {
+        "code": "not_logged_in",
+        "message": "Your Celesto login is missing or invalid. Run 'celesto auth login'.",
+    }
+
+
+def test_refused_key_says_to_log_in_again(backend: Backend, run: Runner) -> None:
+    backend.serve("/v1/integrations/github/actions/runners", {"detail": "Unauthorized."}, 401)
+    assert _error(run("runners", "list", "--json")) == {
+        "code": "unauthorized",
+        "message": "Your Celesto API key was refused. Run 'celesto auth login'.",
+    }
+
+
+@pytest.mark.parametrize("route", [f"{JOB_812}/steps", f"{JOB_812}/steps/4/log"])
+def test_log_github_no_longer_has_points_at_github(
+    finished_job: Backend, run: Runner, route: str
+) -> None:
+    finished_job.serve(
+        JOB_812,
+        _job(812, "failure", native_status="completed", github_job_url="https://github.com/j/812"),
+    )
+    finished_job.serve(route, {"detail": "GitHub no longer has this job"}, 404)
+    assert _error(run("logs", "812", "--step", "4", "--json")) == {
+        "code": "ci_log_unavailable",
+        "message": "GitHub no longer has the log for job 812. "
+        "Open https://github.com/j/812 to check it.",
+    }
+
+
+def test_github_outage_says_to_retry(finished_job: Backend, run: Runner) -> None:
+    finished_job.serve(f"{JOB_812}/steps", {"detail": "GitHub is unavailable. Try again."}, 502)
+    assert _error(run("logs", "812", "--json")) == {
+        "code": "github_unavailable",
+        "message": "GitHub is unavailable right now. Retry in a minute.",
+    }
+
+
+def test_lost_github_app_access_says_to_check_the_installation(
+    finished_job: Backend, run: Runner
+) -> None:
+    finished_job.serve(
+        f"{JOB_812}/steps",
+        {"detail": "GitHub access is unavailable. Check the App installation."},
+        502,
+    )
+    assert _error(run("logs", "812", "--json")) == {
+        "code": "github_access_denied",
+        "message": "Celesto's GitHub App can't read this repository. "
+        "Check its installation in your GitHub organization's settings.",
+    }
+
+
+def test_a_gateway_502_is_not_blamed_on_github(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, {"detail": "Bad Gateway"}, 502)
+    assert _error(run("jobs", "list", "--json")) == {
+        "code": "http_502",
+        "message": "Celesto CI returned HTTP 502. Retry, then check 'celesto auth status'.",
+    }
+
+
+def test_runners_with_a_null_list_is_an_invalid_response(backend: Backend, run: Runner) -> None:
+    backend.serve("/v1/integrations/github/actions/runners", {"runners": None})
+    human = run("runners", "list")
+    assert human.exit_code == 1 and "Traceback" not in human.output
+    assert _error(run("runners", "list", "--json"))["code"] == "cloud_invalid_response"
+
+
+def test_jobs_with_a_null_list_is_an_invalid_response(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, {"items": None, "total": 0})
+    assert _error(run("jobs", "list", "--json"))["code"] == "cloud_invalid_response"
+
+
+def test_logs_with_a_null_step_list_is_an_invalid_response(
+    finished_job: Backend, run: Runner
+) -> None:
+    finished_job.serve(f"{JOB_812}/steps", {"steps": None})
+    assert _error(run("logs", "812", "--json"))["code"] == "cloud_invalid_response"
+
+
+def test_logs_piped_into_a_reader_that_exits_early_ends_quietly(
+    finished_job: Backend, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sink = (tmp_path / "closed").open("w")
+
+    class ClosedPipe(io.TextIOWrapper):
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError
+
+    monkeypatch.setattr(sys, "stdout", ClosedPipe(io.FileIO(sink.fileno(), "w", closefd=False)))
+    assert main(["ci", "logs", "812"]) == 0
+    sink.close()
+
+
+@pytest.mark.parametrize(
+    ("args", "route", "body"),
+    [
+        (("runners", "list"), "/v1/integrations/github/actions/runners", {"runners": [None]}),
+        (("runners", "list"), "/v1/integrations/github/actions/runners", {"runners": [{}]}),
+        (("jobs", "list"), JOBS_PAGE, {"items": ["812"], "total": 1}),
+        (("logs", "812"), f"{JOB_812}/steps", {"steps": [None]}),
+    ],
+)
+def test_malformed_items_are_an_invalid_response_not_a_traceback(
+    backend: Backend, run: Runner, args: tuple[str, ...], route: str, body: Any
+) -> None:
+    backend.serve(JOB_812, _job(812, "failure", native_status="completed"))
+    backend.serve(route, body)
+    human = run(*args)
+    assert human.exit_code == 1 and "Traceback" not in human.output
+    # Items that aren't objects fail in --json too; an object missing fields
+    # passes through there, since --json returns the backend's objects as-is.
+    if body != {"runners": [{}]}:
+        assert _error(run(*args, "--json"))["code"] == "cloud_invalid_response"
+
+
+@pytest.mark.parametrize(
+    ("args", "route", "body"),
+    [
+        (("runners", "list"), "/v1/integrations/github/actions/runners", RUNNERS),
+        (
+            ("jobs", "list"),
+            JOBS_PAGE,
+            {"items": [{"job_id": 812, "status": "failure"}], "total": 1},
+        ),
+        (("jobs", "show", "812"), JOB_812, {"job_id": 812, "status": "failure"}),
+    ],
+)
+def test_text_output_into_a_closed_pipe_ends_quietly(
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    args: tuple[str, ...],
+    route: str,
+    body: Any,
+) -> None:
+    backend.serve(route, body)
+    sink = (tmp_path / "closed").open("w")
+
+    class ClosedPipe(io.TextIOWrapper):
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError
+
+    monkeypatch.setattr(sys, "stdout", ClosedPipe(io.FileIO(sink.fileno(), "w", closefd=False)))
+    assert main(["ci", *args]) == 0
+    sink.close()
+
+
+def test_logs_into_a_pipe_that_closed_early_exits_cleanly(
+    finished_job: Backend, tmp_path: Path
+) -> None:
+    """`celesto ci logs 812 | head -1` in a real process.
+
+    Short output sits in Python's stdout buffer, so the broken pipe surfaces
+    only at the final flush; a reader already gone makes that deterministic.
+    """
+    home = tmp_path / "home"
+    (home / ".celesto").mkdir(parents=True)
+    (home / ".celesto" / "credentials").write_text(_credentials.CREDENTIALS_PATH.read_text())
+    env = {key: value for key, value in os.environ.items() if key != "CELESTO_API_KEY"}
+    env["HOME"] = str(home)
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from celesto.cli.main import main; sys.exit(main())",
+                "ci",
+                "logs",
+                "812",
+            ],
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_end)
+    stderr = process.stderr.decode()
+    assert process.returncode == 0, stderr
+    assert "BrokenPipeError" not in stderr and "Traceback" not in stderr
+
+
+def test_a_redirect_is_not_read_as_job_data(backend: Backend, run: Runner) -> None:
+    backend.serve(JOB_812, {"job_id": 812, "status": "success"}, 302)
+    assert _error(run("jobs", "show", "812", "--json")) == {
+        "code": "http_302",
+        "message": "Celesto CI returned HTTP 302. Retry, then check 'celesto auth status'.",
+    }
+
+
+@pytest.mark.parametrize("total", [None, "40", True])
+def test_jobs_page_without_an_integer_total_is_an_invalid_response(
+    backend: Backend, run: Runner, total: Any
+) -> None:
+    body: dict[str, Any] = {"items": [_job(812, "success")]}
+    if total is not None:
+        body["total"] = total
+    backend.serve(JOBS_PAGE, body)
+    assert _error(run("jobs", "list", "--json"))["code"] == "cloud_invalid_response"
+
+
+def test_unreachable_backend_says_to_check_the_connection(backend: Backend, run: Runner) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed = probe.getsockname()[1]
+    _credentials.write_credentials(
+        api_key="cel_test_key", email="ci@example.invalid", base_url=f"http://127.0.0.1:{closed}"
+    )
+    assert _error(run("runners", "list", "--json")) == {
+        "code": "cloud_transport_error",
+        "message": "Could not reach Celesto (ConnectError). Check your connection and retry.",
+    }
+
+
+def test_unreadable_answer_says_to_retry_or_update(backend: Backend, run: Runner) -> None:
+    backend.serve("/v1/integrations/github/actions/runners", ["not", "an", "object"])
+    assert _error(run("runners", "list", "--json")) == {
+        "code": "cloud_invalid_response",
+        "message": "Celesto returned an invalid response. "
+        "Retry, or run 'celesto update' if it keeps happening.",
+    }
+
+
+def test_other_statuses_name_the_status(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, {"detail": "boom"}, 500)
+    assert _error(run("jobs", "list", "--json")) == {
+        "code": "http_500",
+        "message": "Celesto CI returned HTTP 500. Retry, then check 'celesto auth status'.",
+    }
+
+
+@pytest.mark.parametrize(
+    ("flag", "length", "limit"),
+    [("--search", 201, 200), ("--repo", 256, 255), ("--workflow", 256, 255)],
+)
+def test_filters_longer_than_the_backend_allows_are_refused(
+    backend: Backend, flag: str, length: int, limit: int
+) -> None:
+    result = CliRunner().invoke(build_cli(), ["ci", "jobs", "list", flag, "x" * length])
+    assert result.exit_code == 2
+    assert f"{flag} can be at most {limit} characters." in result.output
+    assert backend.requests == []
+
+
+def test_jobs_list_at_100_suggests_narrowing(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, _page([_job(n, "success") for n in range(100)], total=340))
+    result = run("jobs", "list", "--limit", "100")
+    assert result.output.splitlines()[-1] == (
+        "Showing 100 of 340 jobs. Narrow the list with --status, --repo or --search."
+    )
+
+
+ENV_NAMED_KEY_MESSAGE = (
+    "This API key can't read CI jobs. Set CELESTO_API_KEY to your dashboard's "
+    "default API key, or unset it and run 'celesto auth login'."
+)
+
+
+def _use_environment_key(monkeypatch: pytest.MonkeyPatch, backend: Backend, key: str) -> None:
+    """Set CELESTO_API_KEY and point the transport's default base URL at the stub.
+
+    With the variable set, the transport ignores the stored login's base URL,
+    so its keyword default must change, or the request would go to production.
+    """
+    from celesto._cloud import _CloudComputer
+
+    defaults = _CloudComputer.__init__.__kwdefaults__
+    assert defaults is not None
+    monkeypatch.setitem(defaults, "base_url", backend.url)
+    monkeypatch.setenv("CELESTO_API_KEY", key)
+
+
+def test_named_key_from_the_environment_says_to_replace_it(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_environment_key(monkeypatch, backend, "cel_named_key")
+    backend.serve(JOBS_PAGE, NAMED_KEY_REFUSAL, status=403)
+    assert _error(run("jobs", "list", "--json"))["message"] == ENV_NAMED_KEY_MESSAGE
+
+
+def test_refused_key_from_the_environment_says_to_replace_it(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_environment_key(monkeypatch, backend, "cel_bad_key")
+    backend.serve(JOBS_PAGE, {"detail": "Unauthorized."}, 401)
+    assert _error(run("jobs", "list", "--json"))["message"] == (
+        "Your Celesto API key was refused. Set CELESTO_API_KEY to a valid key, "
+        "or unset it and run 'celesto auth login'."
+    )
+
+
+def test_more_jobs_hint_keeps_the_filters(backend: Backend, run: Runner) -> None:
+    backend.serve(JOBS_PAGE, _page([_job(812, "failure")], total=9))
+    result = run(
+        "jobs",
+        "list",
+        "--status",
+        "failed",
+        "--repo",
+        "acme/api",
+        "--search",
+        "fix login",
+        "--limit",
+        "1",
+    )
+    assert result.output.splitlines()[-1] == (
+        "Showing 1 of 9 jobs. Run 'celesto ci jobs list --status failed --repo acme/api "
+        "--search 'fix login' --limit 100' to see more."
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "command", "recovery"),
+    [
+        (["ci", "jobs", "list", "--limit", "101"], "ci.jobs.list", "celesto ci jobs list --help"),
+        (["ci", "runners", "list", "--bogus"], "ci.runners.list", "celesto ci runners list --help"),
+        (["ci", "logs", "abc"], "ci.logs", "celesto ci logs --help"),
+    ],
+)
+def test_usage_errors_name_the_ci_command(
+    capsys: pytest.CaptureFixture[str], args: list[str], command: str, recovery: str
+) -> None:
+    capsys.readouterr()
+    assert main([*args, "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["command"] == command
+    assert payload["error"]["recovery"] == f"Run '{recovery}' for usage."
+
+
+CI_USAGE = "/v1/billing/usage/ci"
+# The backend's answer for the rows in its own CI usage test (backend
+# tests/e2e/test_ci_usage.py): money is a decimal string with every digit.
+USAGE: dict[str, Any] = {
+    "from_day": "2026-11-29",
+    "to_day": "2026-12-02",
+    "billed_seconds": 6900,
+    "estimated_cost_usd": "0.3500000000000",
+    "daily": [
+        {"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": "0.1800000000"},
+        {"day": "2026-11-30", "seconds": 3600, "estimated_cost_usd": "0.1200000000"},
+        {"day": "2026-12-01", "seconds": 900, "estimated_cost_usd": "0.0300000000"},
+        {"day": "2026-12-02", "seconds": 600, "estimated_cost_usd": "0.0200000000"},
+    ],
+    "by_repository": [
+        {"repository": "example/api", "seconds": 2400, "estimated_cost_usd": "0.2000000000000"},
+        {"repository": "example/web", "seconds": 3600, "estimated_cost_usd": "0.1200000000"},
+        {"repository": None, "seconds": 900, "estimated_cost_usd": "0.0300000000"},
+    ],
+    "running_now": [
+        {
+            "size_id": "standard",
+            "started_at": "2026-12-02T10:00:00Z",
+            "hourly_cost_usd": "0.36",
+            "accrued_cost_usd": "0.054",
+        }
+    ],
+}
+USAGE_FOOTER = [
+    (
+        "Runners are billed only while they run a job. Totals update about every 15 minutes "
+        "and are estimates before credit, not an invoice."
+    ),
+    "Daily figures: add --json. Credit balance: celesto billing balance",
+]
+
+
+def test_usage_prints_billed_runtime_and_cost_by_repository(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, USAGE)
+    result = run("usage", "--from", "2026-11-29", "--to", "2026-12-02")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "CI usage from 2026-11-29 to 2026-12-02 (UTC)",
+        "Billed runtime:  1h 55m",
+        "Estimated cost:  $0.35",
+        "",
+        "REPOSITORY             RUNTIME  ESTIMATED COST",
+        "example/api             40m 0s           $0.20",
+        "example/web              1h 0m           $0.12",
+        "Unattributed CI usage   15m 0s           $0.03",
+        "",
+        "Running now: 1 CI runner on a job. Part of its time may already be in the totals above.",
+        "",
+        *USAGE_FOOTER,
+    ]
+    assert backend.requests == [
+        {
+            "path": CI_USAGE,
+            "query": {"from": "2026-11-29", "to": "2026-12-02"},
+            "authorization": "Bearer cel_test_key",
+        }
+    ]
+
+
+def test_usage_json_is_the_backend_answer_unchanged(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, USAGE)
+    result = run("usage", "--json")
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert (payload["ok"], payload["command"], payload["error"]) == (True, "ci.usage", None)
+    # The same body the hosted MCP's ci_usage tool returns: no rounding, no floats.
+    assert payload["data"] == USAGE
+    # No dates given: the backend picks this UTC month so far.
+    assert backend.requests[0]["query"] == {}
+
+
+@pytest.mark.parametrize(
+    ("amount", "shown"),
+    [
+        ("123456789012345678901234567.125", "$123,456,789,012,345,678,901,234,567.13"),
+        ("99999999999999999999999999.995", "$100,000,000,000,000,000,000,000,000.00"),
+        ("1E+30", "$1,000,000,000,000,000,000,000,000,000,000.00"),
+    ],
+)
+def test_usage_keeps_precise_times_and_large_amounts(
+    backend: Backend, run: Runner, amount: str, shown: str
+) -> None:
+    runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123456+05:30"}
+    answer = {**USAGE, "estimated_cost_usd": amount, "running_now": [runner]}
+    backend.serve(CI_USAGE, answer)
+    assert json.loads(run("usage", "--json").output)["data"] == answer
+    result = run("usage")
+    assert result.exit_code == 0
+    assert f"Estimated cost:  {shown}" in result.output
+
+
+def test_usage_without_ci_runtime_says_so(backend: Backend, run: Runner) -> None:
+    nothing = {
+        **USAGE,
+        "billed_seconds": 0,
+        "estimated_cost_usd": "0",
+        "daily": [],
+        "by_repository": [],
+        "running_now": [],
+    }
+    backend.serve(CI_USAGE, nothing)
+    result = run("usage", "--to", "2026-12-02")
+    assert result.exit_code == 0
+    assert result.output.splitlines() == [
+        "No billed CI runtime from 2026-11-29 to 2026-12-02 (UTC).",
+        "",
+        *USAGE_FOOTER,
+    ]
+    assert backend.requests[0]["query"] == {"to": "2026-12-02"}
+    assert json.loads(run("usage", "--json").output)["data"] == nothing
+
+
+def test_usage_shows_a_cost_even_without_runtime(backend: Backend, run: Runner) -> None:
+    answer = {**USAGE, "billed_seconds": 0, "estimated_cost_usd": "1.23", "by_repository": []}
+    backend.serve(CI_USAGE, {**answer, "daily": [], "running_now": []})
+    lines = run("usage").output.splitlines()
+    assert lines[1:3] == ["Billed runtime:  0s", "Estimated cost:  $1.23"]
+    assert not any(line.startswith("REPOSITORY") for line in lines)
+
+
+def test_usage_with_no_totals_shows_a_live_runner_alone(backend: Backend, run: Runner) -> None:
+    empty = {**USAGE, "billed_seconds": 0, "estimated_cost_usd": "0", "daily": []}
+    backend.serve(CI_USAGE, {**empty, "by_repository": []})
+    assert run("usage").output.splitlines() == [
+        "No billed CI runtime from 2026-11-29 to 2026-12-02 (UTC).",
+        "",
+        "Running now: 1 CI runner on a job.",
+        "",
+        *USAGE_FOOTER,
+    ]
+
+
+def test_usage_rounds_only_for_people(backend: Backend, run: Runner) -> None:
+    repositories = [
+        {"repository": "acme/big", "seconds": 4_000_000, "estimated_cost_usd": "1234.565"},
+        {"repository": "acme/tiny", "seconds": 7, "estimated_cost_usd": "0.0007"},
+    ]
+    backend.serve(
+        CI_USAGE,
+        {
+            **USAGE,
+            "billed_seconds": 4_000_007,
+            "estimated_cost_usd": "1234.5657",
+            "by_repository": repositories,
+            "running_now": [],
+        },
+    )
+    lines = run("usage").output.splitlines()
+    assert lines[1:3] == ["Billed runtime:  1111h 6m", "Estimated cost:  $1,234.57"]
+    assert lines[5:7] == [
+        "acme/big    1111h 6m       $1,234.57",
+        "acme/tiny         7s          <$0.01",
+    ]
+    assert json.loads(run("usage", "--json").output)["data"]["by_repository"] == repositories
+
+
+@pytest.mark.parametrize(
+    ("args", "status", "detail", "code", "message"),
+    [
+        (
+            ("--from", "2026-12-02", "--to", "2026-12-01"),
+            422,
+            "to must not be before from",
+            "invalid_date_range",
+            "--from 2026-12-02 is after --to 2026-12-01. "
+            "Run 'celesto ci usage --from 2026-12-01 --to 2026-12-02'.",
+        ),
+        (
+            ("--from", "2026-12-31", "--to", "2026-01-01"),
+            422,
+            "to must not be before from",
+            "invalid_date_range",
+            "--from 2026-12-31 is after --to 2026-01-01. "
+            "Run 'celesto ci usage --from 2026-01-01 --to 2026-04-02'. "
+            "A range can cover at most 92 days, so read the rest in further ranges.",
+        ),
+        (
+            ("--from", "2026-01-01", "--to", "2026-12-31"),
+            422,
+            "Date range is limited to 92 days",
+            "date_range_too_long",
+            "A range can cover at most 92 days. Start with 'celesto ci usage --from 2026-01-01 "
+            "--to 2026-04-02', then read the rest in further ranges of up to 92 days.",
+        ),
+        # The deployed API hides why: rollup history is being prepared, or prices are unavailable.
+        (
+            (),
+            502,
+            "Upstream service unavailable",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
+            503,
+            "Service temporarily unavailable",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
+            503,
+            "Spend history is being prepared",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
+            404,
+            "Not Found",
+            "ci_usage_unsupported",
+            "This Celesto server doesn't report CI usage yet. "
+            "See CI usage on the dashboard's Usage page.",
+        ),
+        (
+            (),
+            403,
+            NAMED_KEY_REFUSAL["detail"],
+            "api_key_endpoint_not_allowed",
+            "This API key can't read CI usage. "
+            "Run 'celesto auth login' with your dashboard's default API key.",
+        ),
+        (
+            (),
+            500,
+            "Internal Server Error",
+            "http_500",
+            "Celesto CI returned HTTP 500. Retry, then check 'celesto auth status'.",
+        ),
+    ],
+)
+def test_usage_refusals_are_errors_with_a_next_step(
+    backend: Backend,
+    run: Runner,
+    args: tuple[str, ...],
+    status: int,
+    detail: Any,
+    code: str,
+    message: str,
+) -> None:
+    backend.serve(CI_USAGE, {"detail": detail}, status=status)
+    assert _error(run("usage", *args, "--json")) == {"code": code, "message": message}
+
+
+def test_usage_json_prints_only_the_fields_it_checked(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, {**USAGE, "internal_note": "not for output"})
+    assert json.loads(run("usage", "--json").output)["data"] == USAGE
+
+
+def test_usage_json_writes_values_exactly_as_sent(backend: Backend, run: Runner) -> None:
+    runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123+00:00"}
+    day = {**USAGE["daily"][0], "estimated_cost_usd": "0.00000001", "note": "dropped"}
+    answer = {**USAGE, "daily": [day], "running_now": [runner]}
+    backend.serve(CI_USAGE, answer)
+    data = json.loads(run("usage", "--json").output)["data"]
+    assert data["running_now"][0]["started_at"] == "2026-12-02T10:00:00.123+00:00"
+    assert data["daily"] == [{key: value for key, value in day.items() if key != "note"}]
+
+
+@pytest.mark.parametrize("args", [("--from", "9999-12-31"), ("--to", "9999-12-31")])
+def test_usage_handles_the_last_representable_day(
+    backend: Backend, run: Runner, args: tuple[str, ...]
+) -> None:
+    backend.serve(CI_USAGE, {"detail": "to must not be before from"}, status=422)
+    assert _error(run("usage", *args, "--json"))["code"] == "invalid_date_range"
+
+
+def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) -> None:
+    from datetime import UTC, datetime
+
+    backend.serve(CI_USAGE, {"detail": "to must not be before from"}, status=422)
+    today = datetime.now(UTC).date()
+    assert _error(run("usage", "--from", "2999-01-01", "--json"))["message"] == (
+        f"--from 2999-01-01 is after today ({today}, UTC). "
+        "Run 'celesto ci usage' for this month so far."
+    )
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"estimated_cost_usd": "-1"},
+        {"estimated_cost_usd": "NaN"},
+        {"estimated_cost_usd": "lots"},
+        {"estimated_cost_usd": "1_2.3"},
+        {"estimated_cost_usd": "-0.00"},
+        {"estimated_cost_usd": " 0.35"},
+        {"estimated_cost_usd": "1E+31"},
+        {"estimated_cost_usd": "0E+999999999999999999"},
+        {"billed_seconds": True},
+        {"billed_seconds": "6900"},
+        {"estimated_cost_usd": 0.35},
+        {"from_day": 0},
+        {"to_day": "2026-12-02T00:00:00"},
+        {"from_day": "2026-W49"},
+        {"to_day": "20261202"},
+        {"daily": [{"day": "2026-W49-1", "seconds": 1800, "estimated_cost_usd": "0.18"}]},
+        {"daily": [{"day": 0, "seconds": 1800, "estimated_cost_usd": "0.18"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "0"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": 1764669600}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00+00:90"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T24:00:00Z"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02 10:00:00Z"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-W49-3T10:00:00Z"}]},
+        {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
+        {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
+        *(
+            {"by_repository": [{"repository": name, "seconds": 1, "estimated_cost_usd": "0.01"}]}
+            for name in (
+                "",
+                "   ",
+                "acme/é",
+                "acme/\x1b[31mapi",
+                "acme/api\nTotal: $0",
+                "acme/\ud800",
+            )
+        ),
+        {"running_now": None},
+    ],
+)
+def test_usage_rejects_answers_it_cannot_trust(
+    backend: Backend, run: Runner, broken: dict[str, Any]
+) -> None:
+    backend.serve(CI_USAGE, {**USAGE, **broken})
+    for args in (("usage", "--json"), ("usage",)):
+        result = run(*args)
+        assert result.exit_code == 1
+    assert _error(run("usage", "--json"))["code"] == "cloud_invalid_response"
+
+
+@pytest.mark.parametrize("value", ["2026-13-01", "2026-02-30", "12/01/2026", "2026-1-1", "today"])
+def test_usage_refuses_a_date_it_cannot_read(
+    backend: Backend, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    capsys.readouterr()
+    assert main(["ci", "usage", "--from", value, "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["command"] == "ci.usage"
+    assert payload["error"]["message"] == (
+        "Invalid value for '--from': use a date as YYYY-MM-DD, for example 2026-12-01."
+    )
+    assert payload["error"]["recovery"] == "Run 'celesto ci usage --help' for usage."
+    assert backend.requests == []
+
+
+def test_usage_waits_longer_for_an_answer_than_other_ci_commands(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: dict[str, dict[str, float]] = {}
+    send = httpx.HTTPTransport.handle_request
+
+    def record(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        waits[request.url.path] = request.extensions["timeout"]
+        return send(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", record)
+    backend.serve(CI_USAGE, USAGE)
+    backend.serve(JOBS_PAGE, _page([], 0))
+    assert run("usage").exit_code == 0
+    assert run("jobs", "list").exit_code == 0
+    # Only the wait for an answer grows: an unreachable server still fails at 30 seconds.
+    assert waits == {
+        CI_USAGE: {"connect": 30, "read": 60, "write": 30, "pool": 30},
+        JOBS_PAGE: {"connect": 30, "read": 30, "write": 30, "pool": 30},
+    }
+
+
+@pytest.mark.parametrize(
+    "dates",
+    [(), ("--from", "2026-11-29"), ("--from", "2026-11-29", "--to", "2026-12-02")],
+)
+def test_usage_that_gets_no_answer_gives_the_command_to_run_again(
+    backend: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dates: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(ci, "USAGE_WAIT_SECONDS", 0.2)
+    backend.silent.add(CI_USAGE)
+    message = (
+        "Celesto didn't respond for 0.2 seconds. "
+        f"Wait a minute, then run '{' '.join(('celesto ci usage', *dates))}' again."
+    )
+    assert _error(run("usage", *dates, "--json")) == {
+        "code": "ci_usage_timeout",
+        "message": message,
+    }
+    assert main(["ci", "usage", *dates]) == 1
+    assert message in " ".join(capsys.readouterr().err.replace("│", " ").split())
+
+
+def test_usage_that_cannot_connect_in_time_still_says_to_check_the_connection(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    assert _error(run("usage", "--json")) == {
+        "code": "cloud_transport_error",
+        "message": "Could not reach Celesto (ConnectTimeout). Check your connection and retry.",
+    }

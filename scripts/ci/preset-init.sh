@@ -1,22 +1,22 @@
 #!/bin/sh
-# SmolVM PID 1 init for layered presets (codex, claude-code, hermes, pi).
+# Celesto PID 1 init for the bare Ubuntu image.
 #
-# These presets boot off a generic Ubuntu rootfs that doesn't have a
-# preset-specific /init like openclaw does. Rather than running systemd
+# The bare Ubuntu image boots off a generic rootfs that doesn't ship its
+# own /init. Rather than running systemd
 # (which adds 5–15s of boot overhead and isn't needed for a sandbox VM
-# whose only job is to host an agent CLI behind SSH), we replace it with
+# whose only job is to host an agent behind SSH), we replace it with
 # this minimal script that:
 #
 #   1. mounts the essential virtual filesystems
 #   2. starts the vsock guest-agent control plane
 #   3. brings up loopback + eth0 (DHCP-style static IP from kernel cmdline)
-#   4. generates a lightweight SSH host key on first boot
+#   4. generates a fresh SSH host key on each cold boot
 #   5. injects the launching user's pubkey from the kernel cmdline param
-#      smolvm.authorized_key_b64=<base64> (matches openclaw's mechanism)
+#      celesto.authorized_key_b64=<base64>
 #   6. starts sshd
 #   7. parks PID 1 in a sleep loop, signal-handling Firecracker shutdown
 #
-# Mirrors `_base_init_script()` in src/smolvm/images/builder.py — keep
+# Mirrors `_base_init_script()` in src/celesto/images/builder.py — keep
 # them in sync if either changes.
 
 set -u
@@ -27,7 +27,7 @@ set -u
 # Firecracker → VM hangs). We disable CAD so the kernel sends SIGINT to
 # PID 1 instead, where we trap it.
 shutdown() {
-    echo "SmolVM init: shutting down..."
+    echo "Celesto init: shutting down..."
     kill -TERM -1 2>/dev/null
     sleep 0.2
     sync
@@ -48,15 +48,15 @@ log_ts() {
     STAGE="$1"
     EPOCH="$(ts_epoch)"
     UPTIME="$(ts_uptime)"
-    LINE="SMOLVM_TS stage=${STAGE} epoch_s=${EPOCH} uptime_s=${UPTIME}"
+    LINE="CELESTO_TS stage=${STAGE} epoch_s=${EPOCH} uptime_s=${UPTIME}"
     echo "$LINE"
     if [ -d /run ]; then
-        mkdir -p /run/smolvm 2>/dev/null || true
-        printf '{"stage":"%s","epoch_s":%s,"uptime_s":%s}\n' "$STAGE" "$EPOCH" "$UPTIME" >> /run/smolvm/milestones.jsonl 2>/dev/null || true
-        printf '{"stage":"%s","epoch_s":%s,"uptime_s":%s}\n' "$STAGE" "$EPOCH" "$UPTIME" >> /run/smolvm/boot-milestones.jsonl 2>/dev/null || true
+        mkdir -p /run/celesto 2>/dev/null || true
+        printf '{"stage":"%s","epoch_s":%s,"uptime_s":%s}\n' "$STAGE" "$EPOCH" "$UPTIME" >> /run/celesto/milestones.jsonl 2>/dev/null || true
+        printf '{"stage":"%s","epoch_s":%s,"uptime_s":%s}\n' "$STAGE" "$EPOCH" "$UPTIME" >> /run/celesto/boot-milestones.jsonl 2>/dev/null || true
     fi
     if [ -d /var/log ]; then
-        echo "$LINE" >> /var/log/smolvm-boot.log 2>/dev/null || true
+        echo "$LINE" >> /var/log/celesto-boot.log 2>/dev/null || true
     fi
 }
 
@@ -69,6 +69,10 @@ mount -t devtmpfs dev /dev 2>/dev/null   # may already be mounted
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /run
+mkdir -p /sys/fs/cgroup
+if ! grep -q ' /sys/fs/cgroup cgroup2 ' /proc/mounts; then
+    mount -t cgroup2 cgroup2 /sys/fs/cgroup
+fi
 # Keep /tmp on the root disk, not tmpfs. Package managers use /tmp for
 # temporary writes, and a memory-sized tmpfs can fill up even when the disk
 # still has plenty of space.
@@ -87,13 +91,13 @@ log_ts "root-ready"
 # ready without waiting for SSH host-key generation or network setup. SSH-only
 # sandboxes can still boot if the agent is missing, but vsock sandboxes require
 # the Rust agent to answer.
-# Mirrors _base_init_script() in src/smolvm/images/builder.py.
+# Mirrors _base_init_script() in src/celesto/images/builder.py.
 log_ts "guest-agent-start"
-if [ -x /usr/local/bin/smolvm-guest-agent ]; then
-    /usr/local/bin/smolvm-guest-agent --listen vsock://1024 >/var/log/smolvm-agent.log 2>&1 &
-    echo "SmolVM init: guest agent started (PID=$!)"
+if [ -x /usr/local/bin/celesto-guest-agent ]; then
+    /usr/local/bin/celesto-guest-agent --listen vsock://1024 >/var/log/celesto-agent.log 2>&1 &
+    echo "Celesto init: guest agent started (PID=$!)"
 else
-    echo "SmolVM init: guest agent not found; vsock control will be unavailable" >&2
+    echo "Celesto init: guest agent not found; vsock control will be unavailable" >&2
 fi
 log_ts "guest-agent-started"
 
@@ -128,15 +132,15 @@ netmask_to_prefix() {
 }
 
 IP_CONFIG=$(cat /proc/cmdline | tr ' ' '\n' | grep '^ip=' | head -1)
-GUEST_MANAGED=$(cat /proc/cmdline | tr ' ' '\n' | grep '^smolvm.network=guest' | head -1)
+GUEST_MANAGED=$(cat /proc/cmdline | tr ' ' '\n' | grep -E '^(celesto|smolvm)\.network=guest' | head -1)
 
 configure_guest_managed_network() {
     ip link set lo up
 
     # A custom hook is the authoritative static/DHCP configuration supplied
     # inside the image. The interface name is passed as its first argument.
-    if [ -x /etc/smolvm/network.sh ]; then
-        /etc/smolvm/network.sh eth0
+    if [ -x /etc/celesto/network.sh ]; then
+        /etc/celesto/network.sh eth0
         return $?
     fi
 
@@ -147,7 +151,7 @@ configure_guest_managed_network() {
         return
     fi
 
-    # SmolVM-provided images use guest-side DHCP when no static hook exists.
+    # Celesto-provided images use guest-side DHCP when no static hook exists.
     ip link set eth0 up 2>/dev/null || true
     if command -v udhcpc >/dev/null 2>&1 && udhcpc -q -n -t 5 -i eth0; then
         return
@@ -156,7 +160,7 @@ configure_guest_managed_network() {
         return
     fi
 
-    echo "SmolVM init: eth0 has no guest network configuration; add /etc/smolvm/network.sh" >&2
+    echo "Celesto init: eth0 has no guest network configuration; add /etc/celesto/network.sh" >&2
     return 1
 }
 
@@ -166,7 +170,6 @@ if [ -n "$GUEST_MANAGED" ]; then
     else
         log_ts "net-config-failed"
     fi
-    hostname smolvm
     log_ts "net-config-done"
 else
     if [ -n "$IP_CONFIG" ]; then
@@ -195,25 +198,49 @@ else
         echo "nameserver 8.8.4.4" >> /etc/resolv.conf
     fi
 
-    hostname smolvm
     log_ts "net-config-done"
     log_ts "net-ready"
 fi
 
+hostname celesto
+if ! grep -Fqx '127.0.1.1 celesto # Celesto guest hostname' /etc/hosts 2>/dev/null; then
+    echo '127.0.1.1 celesto # Celesto guest hostname' >> /etc/hosts
+fi
+
 # ── SSH host keys ────────────────────────────────────────────
 log_ts "ssh-hostkey-check-start"
-if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
-    ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" -q 2>/dev/null
+# /run is tmpfs. Rotate on cold boot, even when the disk contains old keys.
+# Use the same identity for console pinning and sshd.
+HOSTKEY=/run/ssh_host_ed25519_key
+if grep -q ' /run tmpfs ' /proc/mounts &&
+    ssh-keygen -t ed25519 -f "$HOSTKEY" -N "" -q </dev/null &&
+    read -r KEY_TYPE KEY_DATA _ < "$HOSTKEY.pub" && [ -n "$KEY_DATA" ]; then
+    # -h adds to HostKey directives, including those in included files.
+    # Check the effective configuration before publishing the boot identity.
+    if ! SSHD_CONFIG=$(/usr/sbin/sshd -T -h "$HOSTKEY"); then
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Check the sshd configuration error above." >&2
+    elif HOSTKEYS=$(printf '%s\n' "$SSHD_CONFIG" | awk 'tolower($1) == "hostkey" {print $2}') &&
+        [ "$HOSTKEYS" = "$HOSTKEY" ]; then
+        echo "CELESTO_SSH_HOST_KEY $KEY_TYPE $KEY_DATA"
+    else
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Remove extra HostKey entries from sshd_config." >&2
+    fi
+else
+    HOSTKEY=
+    echo "Celesto init: SSH host key generation failed. SSH is disabled." >&2
 fi
 log_ts "ssh-hostkey-check-done"
 
 # ── Pubkey injection from kernel cmdline ─────────────────────
-# Format: smolvm.authorized_key_b64=<base64-of-the-pubkey-line>.
-# Same mechanism as openclaw — published images don't bake keys at
-# build time, so each VM gets the launching user's key.
+# Format: celesto.authorized_key_b64=<base64-of-the-pubkey-line>. The legacy
+# parameter is accepted while published images transition to Celesto.
+# Published images don't bake keys at build time, so each VM gets the launching
+# user's key.
 log_ts "ssh-authkey-inject-start"
 AUTHKEY_B64=$(cat /proc/cmdline | tr ' ' '\n' \
-    | grep '^smolvm\.authorized_key_b64=' | head -1 | cut -d= -f2-)
+    | grep -E '^(celesto|smolvm)\.authorized_key_b64=' | head -1 | cut -d= -f2-)
 if [ -n "$AUTHKEY_B64" ]; then
     DECODED=$(echo "$AUTHKEY_B64" | base64 -d 2>/dev/null)
     if [ -n "$DECODED" ]; then
@@ -232,7 +259,7 @@ log_ts "ssh-authkey-inject-done"
 # periodically re-read the emulated hardware RTC — which QEMU keeps
 # pinned to host wall-clock time (-rtc clock=host) — and step the
 # system clock to match. No-ops on backends with no RTC (Firecracker).
-# Mirrors _base_init_script() in src/smolvm/images/builder.py.
+# Mirrors _base_init_script() in src/celesto/images/builder.py.
 log_ts "clock-sync-start"
 HWCLOCK=""
 for cand in hwclock /usr/sbin/hwclock /sbin/hwclock; do
@@ -248,17 +275,19 @@ if [ -n "$HWCLOCK" ]; then
             sleep 30
         done
     ) &
-    echo "SmolVM init: clock-sync loop started (PID=$!)"
+    echo "Celesto init: clock-sync loop started (PID=$!)"
     log_ts "clock-sync-started"
 else
     log_ts "clock-sync-disabled"
 fi
 
-log_ts "sshd-start"
-/usr/sbin/sshd -e &
-log_ts "sshd-invoked"
+if [ -n "$HOSTKEY" ]; then
+    log_ts "sshd-start"
+    /usr/sbin/sshd -e -h "$HOSTKEY" &
+    log_ts "sshd-invoked"
+fi
 
-echo "SmolVM init complete: IP=${GUEST_IP}, SSH listening on port 22"
+echo "Celesto init complete: IP=${GUEST_IP}"
 log_ts "init-complete"
 
 # ── Keep PID 1 alive ────────────────────────────────────────

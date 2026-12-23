@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Measure file and directory transfer through SmolVM control channels."""
+"""Measure file and directory transfer through Celesto control channels."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def sha256_file(path: Path) -> str:
 
 def write_payload(path: Path, *, size: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    block = hashlib.sha256(f"smolvm-transfer-benchmark:{size}".encode()).digest()
+    block = hashlib.sha256(f"celesto-transfer-benchmark:{size}".encode()).digest()
     remaining = size
     with path.open("wb") as handle:
         while remaining > 0:
@@ -112,10 +112,10 @@ def dry_run_records(args: argparse.Namespace, sizes: list[int]) -> list[dict[str
 
 
 def run_iteration(args: argparse.Namespace, iteration: int, sizes: list[int]) -> dict[str, Any]:
-    from smolvm.facade import SmolVM
+    from celesto.facade import Celesto
 
     sandbox_hint = f"{args.name_prefix}-{uuid.uuid4().hex[:8]}"
-    workspace = Path(tempfile.mkdtemp(prefix=f"smolvm-transfer-{iteration}-"))
+    workspace = Path(tempfile.mkdtemp(prefix=f"celesto-transfer-{iteration}-"))
     record: dict[str, Any] = {
         "iter": iteration,
         "sandbox_hint": sandbox_hint,
@@ -125,7 +125,7 @@ def run_iteration(args: argparse.Namespace, iteration: int, sizes: list[int]) ->
         "file_records": [],
         "directory_record": None,
     }
-    vm = SmolVM(
+    vm = Celesto(
         backend=args.backend,
         os=args.os,
         comm_channel=None if args.comm_channel == "auto" else args.comm_channel,
@@ -170,7 +170,7 @@ def run_iteration(args: argparse.Namespace, iteration: int, sizes: list[int]) ->
 def measure_file_round_trip(vm: Any, workspace: Path, *, size: int) -> dict[str, Any]:
     source = workspace / f"source-{size}.bin"
     target = workspace / f"download-{size}.bin"
-    remote = f"/tmp/smolvm-transfer-bench/file-{size}.bin"
+    remote = f"/tmp/celesto-transfer-bench/file-{size}.bin"
     write_payload(source, size=size)
     source_hash = sha256_file(source)
 
@@ -200,7 +200,7 @@ def measure_directory_round_trip(
 ) -> dict[str, Any]:
     source = workspace / "dir-source"
     target = workspace / "dir-download"
-    remote = "/tmp/smolvm-transfer-bench/directory"
+    remote = "/tmp/celesto-transfer-bench/directory"
     create_directory_payload(source, files=files, file_size=file_size)
     source_digest = directory_digest(source)
 

@@ -14,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Use SmolVM as a LangChain tool.
+"""Use Celesto as a LangChain tool.
 
 Install:
-    pip install smolvm langchain langchain-openai
+    pip install 'celesto==0.0.15a0' langchain langchain-openai
 
 Required environment:
     export OPENAI_API_KEY=...
@@ -26,7 +26,7 @@ Optional environment:
     export LANGCHAIN_MODEL=openai:gpt-4.1
 
 Before running:
-    smolvm doctor
+    celesto doctor
 
 Example:
     python examples/agent_tools/langchain_tool.py
@@ -38,7 +38,7 @@ import os
 from pprint import pprint
 from typing import Any
 
-from smolvm import SmolVM
+from celesto import Celesto
 
 DEFAULT_MODEL = "openai:gpt-5.4"
 
@@ -64,20 +64,20 @@ def _format_command_result(exit_code: int, stdout: str, stderr: str) -> str:
     )
 
 
-def run_in_smolvm(command: str, timeout: int = 30) -> str:
-    """Run a shell command inside an ephemeral SmolVM sandbox.
+def run_in_celesto(command: str, timeout: int = 30) -> str:
+    """Run a shell command inside an ephemeral Celesto sandbox.
 
     Args:
         command: Shell command to execute inside the sandbox guest.
         timeout: Maximum number of seconds to wait for the command.
     """
-    with SmolVM() as vm:
+    with Celesto() as vm:
         result = vm.run(command, timeout=timeout)
         return _format_command_result(result.exit_code, result.stdout, result.stderr)
 
 
 def main() -> None:
-    """Run a minimal LangChain agent that can call SmolVM as a tool."""
+    """Run a minimal LangChain agent that can call Celesto as a tool."""
     create_agent = _require_dependency(
         "langchain.agents:create_agent",
         "pip install langchain langchain-openai",
@@ -88,15 +88,15 @@ def main() -> None:
     )
     agent = create_agent(
         model=os.environ.get("LANGCHAIN_MODEL", DEFAULT_MODEL),
-        tools=[tool(run_in_smolvm)],
+        tools=[tool(run_in_celesto)],
         system_prompt=(
-            "You are a coding assistant with access to a secure SmolVM sandbox. "
-            "For shell or Python inspection requests, call run_in_smolvm exactly "
+            "You are a coding assistant with access to a secure Celesto sandbox. "
+            "For shell or Python inspection requests, call run_in_celesto exactly "
             "once and then summarize the result."
         ),
     )
     prompt = (
-        "Use run_in_smolvm to run this exact command inside the sandbox: "
+        "Use run_in_celesto to run this exact command inside the sandbox: "
         "`uname -a && python3 --version`. Then summarize what you found."
     )
     result = agent.invoke({"messages": [{"role": "user", "content": prompt}]})

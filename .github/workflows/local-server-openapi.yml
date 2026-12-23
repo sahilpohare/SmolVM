@@ -1,0 +1,68 @@
+name: Celesto local server OpenAPI sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/celesto/server/**"
+      - "scripts/dump_openapi.py"
+      - "ts/celesto-local-server.openapi.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/local-server-openapi.yml"
+  pull_request:
+    paths:
+      - "src/celesto/server/**"
+      - "scripts/dump_openapi.py"
+      - "ts/celesto-local-server.openapi.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/local-server-openapi.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: Local server OpenAPI drift
+    runs-on: celesto-standard
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'celesto-core/Cargo.toml', 'guest-agent/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39
+
+      - name: Install dependencies
+        run: uv sync --extra dashboard
+
+      - name: Re-dump the OpenAPI spec
+        run: uv run python scripts/dump_openapi.py
+
+      - name: Fail if the committed spec is stale
+        run: |
+          if ! git diff --exit-code -- ts/celesto-local-server.openapi.json; then
+            echo "::error::ts/celesto-local-server.openapi.json is out of date. Run 'npm run sync' in ts/ and commit the result."
+            exit 1
+          fi

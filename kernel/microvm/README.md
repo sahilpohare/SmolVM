@@ -1,19 +1,85 @@
-# SmolVM microvm Kernel
+# Celesto microvm Kernel
 
-This directory holds the recipe for the **only** Linux kernels SmolVM
-ships. One Linux source build per arch produces TWO artifacts that
-together cover every runtime SmolVM supports:
+Celesto builds separate guest kernels for ordinary sandboxes and GitHub CI.
+Both use the same pinned Linux source, common configuration, and architecture
+configuration. GitHub CI adds XFS for filesystem-intensive workloads and Landlock,
+so CI tools can sandbox themselves. Builds need
+Python 3 in addition to the compiler and kernel build dependencies; arm64 uses
+it to generate DRM register headers.
 
-- `vmlinux-<arch>.elf`  — the uncompressed ELF, for **Firecracker** and **libkrun**.
-- `vmlinux-<arch>.image` — the boot wrapper (`bzImage` on x86, `Image` on arm64), for **QEMU**.
+```text
+linux.version + linux.sha256
+  config.fragment + config.<arch>.fragment
+    profiles/sandbox.fragment       -> vmlinux-<arch>.{elf,image,config}
+    profiles/github-ci.fragment     -> vmlinux-github-ci-<arch>.{elf,image,config}
+```
 
-Both formats come from the same source build with the same Kconfig and
-boot identically; the difference is just the container the runtime
-expects.
+The sandbox profile keeps XFS and Landlock disabled. The CI overlay enables both
+as built-ins; neither profile requires kernel modules or an initrd in production.
+Landlock lets an unprivileged program restrict its own file and network access.
+It grants no permissions and stays inactive until a program asks for it.
+Each build produces an ELF for Firecracker and an Image/bzImage for QEMU.
+
+Build a specific profile and architecture on Linux:
+
+```sh
+CELESTO_KERNEL_PROFILE=github-ci CELESTO_ARCH_OVERRIDE=amd64 \
+  OUT_DIR=/tmp/kernel-out bash kernel/microvm/build.sh
+```
+
+Cross builds also set `CROSS_COMPILE` to the matching toolchain prefix.
+`JOBS` limits compile parallelism. Work directories include both profile and
+architecture so one build cannot reuse another profile's configuration.
+Fragment validation checks the final requested value after child overrides,
+then rejects any value that Kconfig changes while resolving dependencies.
+
+Kernel releases use `KERNELS_RELEASE_TAG`, independently of rootfs releases at
+`IMAGES_RELEASE_TAG`. Candidate AMD64 kernel URLs can be selected with
+`CELESTO_KERNELS_RELEASE_TAG` before importing the SDK. ARM sandbox kernels
+use `ARM_KERNELS_RELEASE_TAG`, independent of that override. Pin the actual SHA-256
+for every profile, architecture, and format after building and qualification;
+changing a release tag does not waive checksum verification.
+
+Runtime caches include the complete kernel digest in the filename. Existing
+saved VM configurations keep their original kernel path across an upgrade.
+Callers choose a workload profile when resolving the guest kernel.
+
+## Boot qualification
+
+The smoke recipe in `smoke/` builds an Ubuntu guest with Docker and filesystem
+tools. Export one guest filesystem per architecture, then run on a Linux host
+with QEMU, e2fsprogs, xfsprogs, and Python 3 installed:
+
+```sh
+docker build --platform linux/amd64 -f kernel/microvm/smoke/Guest.Dockerfile \
+  -t celesto-kernel-smoke:amd64 kernel/microvm/smoke
+container=$(docker create celesto-kernel-smoke:amd64)
+mkdir -p /tmp/kernel-guest
+docker export "$container" | tar -C /tmp/kernel-guest -xf -
+docker rm "$container"
+bash kernel/microvm/smoke/run.sh amd64 /tmp/kernel-out /tmp/kernel-guest /tmp/kernel-proof
+```
+
+The AMD64 release runner boots each profile from an ext4 root filesystem
+in QEMU twice, checks ext4 persistence, namespaces, Docker overlay storage,
+container memory/CPU limits, bridge DNS/HTTP, and CI XFS mounting with reflinks.
+`receipt.json` records the tested kernel digests, sizes, checks, and console log
+paths. A failed rerun removes any previous success receipt. Run the negative
+control with a separate output directory to prove an XFS-enabled CI kernel is
+rejected when presented as the sandbox kernel:
+
+```sh
+bash kernel/microvm/smoke/reject-ci-as-sandbox.sh \
+  amd64 /tmp/kernel-out /tmp/kernel-guest /tmp/kernel-negative-proof
+```
+
+The negative-control receipt requires both rejection for the expected reason
+and removal of a deliberately planted stale success receipt. Applications should also qualify guest-agent integration and networking in
+their own environments before adopting a new kernel.
 
 ## Why this exists
 
-Before 0.0.14a0 SmolVM fetched kernels from two external CDNs:
+Before 0.0.14a0 Celesto fetched kernels from two external CDNs:
 
 - **Firecracker's CI S3 bucket** (`s3.amazonaws.com/spec.ccfc.min/.../vmlinux-5.10.198`) — for Firecracker on Linux. Pinned to Linux 5.10.
 - **Ubuntu cloud-images** (`cloud-images.ubuntu.com/.../vmlinuz-generic`) — paired with a matching initrd for the QEMU+Ubuntu auto-config path.
@@ -25,7 +91,7 @@ we don't need (Bluetooth, USB, sound, gpio, …) — extra attack surface
 for a sandbox that just needs virtio + ext4 + sshd.
 
 The kernel built here closes that gap: a single in-house source build,
-microvm-tuned, on Linux 6.12.x LTS.
+microvm-tuned, on the upstream release pinned in `linux.version`.
 
 ## Runtime ↔ format compatibility
 
@@ -39,12 +105,12 @@ What each runtime accepts as `-kernel` / `--kernel-image-path`:
 | **libkrun**       | ✅ required (Firecracker-API-compatible) | ❌ same as Firecracker | Same loader as Firecracker. |
 
 Bottom line: ship both formats per arch. The runtime-side mapping lives
-in [`_kernel_format_for_vmm`](../../src/smolvm/images/published.py).
+in [`_kernel_format_for_vmm`](../../src/celesto/images/published.py).
 
 ## What features each runtime actually exercises
 
 Driver / Kconfig matrix — what's *required* (not just nice-to-have) for
-the runtimes SmolVM uses today:
+the runtimes Celesto uses today:
 
 | Feature group          | Kconfig (relevant)              | Firecracker | QEMU virt aarch64 | QEMU q35 amd64 | libkrun |
 |---                     |---                              |---          |---                |---             |---|
@@ -63,7 +129,7 @@ the runtimes SmolVM uses today:
 | **Filesystems** (no-initrd boot of guest rootfs) | `CONFIG_EXT4_FS` | required (rootfs) | required | required | required |
 |                        | `CONFIG_ISO9660_FS`             | – | required (cloud-init NoCloud seed disk on `/dev/vdb`) | required | – |
 |                        | `CONFIG_FUSE_FS`                | required (guest FUSE filesystems such as JuiceFS) | required | required | required |
-| **Workspace mounts**   | `CONFIG_NET_9P`, `CONFIG_NET_9P_VIRTIO`, `CONFIG_9P_FS` | – | required (`smolvm <preset> start --mount …`) | required | – |
+| **Workspace mounts**   | `CONFIG_NET_9P`, `CONFIG_NET_9P_VIRTIO`, `CONFIG_9P_FS` | – | required (`celesto <preset> start --mount …`) | required | – |
 |                        | `CONFIG_OVERLAY_FS`             | – | required (read-only mount = 9p+overlay) | required | – |
 | **No modules**         | `# CONFIG_MODULES is not set`   | required (no initrd to load modules from) | required | required | required |
 
@@ -77,7 +143,7 @@ That's what the fragments in this directory encode.
   as Kconfig symbols in the Linux 6.x random.c rewrite. They're now
   cmdline params (`random.trust_cpu=on`, default ON) — we get the
   fast-sshd-hostkey-gen behavior for free.
-- `CONFIG_VIRTIO_FS` (virtiofs) — SmolVM's workspace mounts use
+- `CONFIG_VIRTIO_FS` (virtiofs) — Celesto's workspace mounts use
   virtio-9p instead. Adding virtiofs is a future enhancement; not
   load-bearing today.
 - KVM / Hypervisor.framework paravirt symbols (`CONFIG_KVM_GUEST`,
@@ -86,7 +152,7 @@ That's what the fragments in this directory encode.
   enables what's needed.
 - Kernel modules — see "no modules" row above. The kernel ships without
   `/lib/modules/$(uname -r)`, so userspace `modprobe` will fail with
-  "module not found" even for built-in drivers. The SmolVM facade's
+  "module not found" even for built-in drivers. The Celesto facade's
   workspace-mount probe treats `/proc/filesystems` as the source of
   truth for what's registered (see the fast-path in
   `_ensure_9p_workspace_support`).
@@ -95,12 +161,15 @@ That's what the fragments in this directory encode.
 
 | File | Role |
 |---|---|
-| `linux.version` | Single line: the upstream Linux release we build (e.g. `6.12.10`). LTS-line for stability. |
+| `linux.version` | Single line: the upstream Linux release we build (e.g. `6.12.10`). Updated after checking upstream stable releases and advisories. |
 | `linux.sha256` | One `sha256sum -c` line for the tarball at `cdn.kernel.org`. |
 | `config.fragment` | Common deltas vs `x86_64_defconfig` (x86) / `defconfig` (arm64) — symbols that exist on both archs. Every line carries an inline `# why:` comment — that's the source of truth for "why is this in our kernel." |
 | `config.amd64.fragment` | x86-only deltas (8250 console). Merged on top of `config.fragment` for amd64 builds. |
 | `config.arm64.fragment` | arm64-only deltas (PCI host-generic, PL011 console). Merged on top of `config.fragment` for arm64 builds. |
 | `build.sh` | The exact recipe CI runs. Also runnable locally — see below. |
+
+Linux 7.3.9 ships for AMD64 and ARM64 sandboxes. The GitHub CI profile
+is available on AMD64.
 
 ## Building locally
 
@@ -121,7 +190,7 @@ MAKE=gmake bash build.sh
 Cross-builds work too if you have the toolchain:
 
 ```sh
-SMOLVM_ARCH_OVERRIDE=arm64 ARCH=arm64 \
+CELESTO_ARCH_OVERRIDE=arm64 ARCH=arm64 \
     CROSS_COMPILE=aarch64-linux-gnu- \
     bash build.sh
 ```
@@ -137,8 +206,8 @@ mismatched gcc flags):
 ```sh
 # Quick: stop after fragment verification (~30 s, no kernel compile).
 docker run --rm --platform=linux/arm64 \
-    -v "$PWD":/src:ro -e SMOLVM_VERIFY_ONLY=1 \
-    -e SMOLVM_ARCH_OVERRIDE=arm64 ubuntu:24.04 \
+    -v "$PWD":/src:ro -e CELESTO_VERIFY_ONLY=1 \
+    -e CELESTO_ARCH_OVERRIDE=arm64 ubuntu:24.04 \
     bash -c 'apt-get update -qq && \
         apt-get install -y --no-install-recommends \
         build-essential bc bison flex libssl-dev libelf-dev \
@@ -149,11 +218,11 @@ docker run --rm --platform=linux/arm64 \
 # Full: produces a real vmlinux in /tmp/out (~5–8 min on M-series).
 mkdir -p /tmp/out && docker run --rm --platform=linux/arm64 \
     -v "$PWD":/src:ro -v /tmp/out:/out -e OUT_DIR=/out \
-    -e SMOLVM_ARCH_OVERRIDE=arm64 ubuntu:24.04 \
-    bash -c '<same setup as above, drop SMOLVM_VERIFY_ONLY>'
+    -e CELESTO_ARCH_OVERRIDE=arm64 ubuntu:24.04 \
+    bash -c '<same setup as above, drop CELESTO_VERIFY_ONLY>'
 ```
 
-Swap `--platform=linux/amd64` + `SMOLVM_ARCH_OVERRIDE=amd64` for the x86 build.
+Swap `--platform=linux/amd64` + `CELESTO_ARCH_OVERRIDE=amd64` for the x86 build.
 
 ## Smoke-testing locally
 
@@ -166,7 +235,7 @@ slow boot.
 ```sh
 qemu-system-aarch64 -machine virt,accel=hvf -cpu host -smp 2 -m 1024 \
     -kernel vmlinux-arm64.image \
-    -drive file=/path/to/openclaw/rootfs.ext4,format=raw,if=none,id=root \
+    -drive file=/path/to/rootfs.ext4,format=raw,if=none,id=root \
     -device virtio-blk-pci,drive=root \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -append "console=ttyAMA0 reboot=k panic=1 init=/init root=/dev/vda rw" \
@@ -181,37 +250,40 @@ check the rootfs has a valid `/init`. If you see nothing at all, check
 
 ## Updating Linux
 
-```sh
-# 1. Pick a newer 6.12.x patch from https://kernel.org
-echo 6.12.X > linux.version
+1. Check [kernel.org](https://kernel.org/releases.json) for the current stable
+   `latest_stable.version` value (rather than the maintained `stable` series entry)
+   and review advisories against the configured features.
 
-# 2. One-time setup: import the kernel.org release signing keys so we can
-#    verify checksums cryptographically, not just over HTTPS. Trusting only
-#    HTTPS means a CDN/TLS compromise could feed us a bogus checksum file.
-#    Keys and fingerprints: https://www.kernel.org/signature.html
-gpg --locate-keys torvalds@kernel.org gregkh@kernel.org
+1. Download its tarball and detached `.tar.sign` from the matching `v<major>.x`
+   directory. Verify the uncompressed tar signature against a maintainer
+   fingerprint published in [kernel.org's instructions](https://www.kernel.org/signature.html):
 
-# 3. Fetch the clearsigned checksum file, verify the signature, then extract
-#    the line for our pinned version. `gpg --verify` exits non-zero if the
-#    signature is bad or the signer isn't in your keyring.
-curl -sLO https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
-gpg --verify sha256sums.asc
-grep "linux-$(cat linux.version).tar.xz" sha256sums.asc > linux.sha256
-rm sha256sums.asc
-cat linux.sha256  # sanity check
+   ```sh
+   xz -cd linux-<version>.tar.xz | gpg --verify linux-<version>.tar.sign -
+   sha256sum linux-<version>.tar.xz
+   ```
 
-# 4. Build locally to confirm the fragment still applies cleanly
-bash build.sh
-# If "Fragment verification failed", a symbol was renamed/moved in upstream
-# Linux. Check the message, find the new symbol name, update fragment.
+1. Update `linux.version` and `linux.sha256`, then build both profiles on AMD64. Resolve every fragment validation failure against upstream
+   Kconfig; preserve existing Docker and networking capabilities.
 
-# 5. Commit and push — CI rebuilds and re-uploads the kernel.
-```
+1. Run the boot qualification above. Save the source signature result,
+   compiler versions, effective configurations, artifact sizes and hashes,
+   and boot receipts.
+
+1. Publish the qualified artifacts under a new immutable kernel release tag.
+   Update `KERNELS_RELEASE_TAG`, `BASE_KERNELS`, and `CI_KERNELS` from those
+   exact artifacts. Update `ARM_KERNELS_RELEASE_TAG` and the ARM hashes
+   only when the ARM sandbox has also passed boot qualification. Keep rootfs pins separate.
+
+1. Qualify SDK integration and networking in each supported runtime environment.
+   Existing saved VMs retain their older kernels; upgrading the default does
+   not patch a running guest. Recreating those guests needs a separate
+   lifecycle plan that preserves their data.
 
 ## Naming convention (asymmetric, by design)
 
-The artifacts are named `vmlinux-<arch>.elf` (Firecracker / libkrun) and
-`vmlinux-<arch>.image` (QEMU) — both preset-independent. The existing
+Sandbox artifacts are named `vmlinux-<arch>.elf` (Firecracker / libkrun) and
+`vmlinux-<arch>.image` (QEMU) — both preset-independent. CI inserts `github-ci-` before the architecture. The existing
 **Firecracker** artifacts produced by the old per-preset build are named
 `<preset>-<arch>-vmlinux.bin` — per-preset, even though the kernel itself
 doesn't depend on the preset. That asymmetry is intentional for now: the
@@ -229,8 +301,8 @@ task.
 - **FUSE is built in.** Guest filesystems such as JuiceFS still need userspace
   packages in the rootfs, but the kernel must provide `/dev/fuse` because
   there is no initrd or module tree to load it later.
-- **Maintenance burden.** Bumping Linux means re-running `build.sh` once
-  to verify the fragment still applies, then committing. CI cache by input
-  hash means the rebuild is free until inputs change.
+- **Maintenance burden.** Bumping Linux means building both AMD64 profiles,
+  verifying the resolved fragments, and running the boot qualification above.
+  CI caches build artifacts by input hash until inputs change.
 - **Vendor independence.** We don't depend on third-party kernel publishers
   (iximiuz, etc.); we build from upstream sources only.

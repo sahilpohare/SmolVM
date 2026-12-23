@@ -1,0 +1,5075 @@
+# Copyright 2026 Celesto AI
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for Celesto CLI commands."""
+
+import ast
+import json
+import os
+from collections.abc import Generator
+from contextlib import nullcontext
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, NoReturn, cast
+from unittest.mock import ANY, MagicMock, patch
+
+import click
+import pytest
+from rich.panel import Panel
+from rich.text import Text
+
+import celesto.cli.main
+from celesto.cli.main import (
+    DASHBOARD_ALLOW_BETA_ENV,
+    _current_version_is_prerelease,
+    build_cli,
+    main,
+)
+from celesto.exceptions import BrowserSessionNotFoundError, VMNotFoundError
+from celesto.types import (
+    BrowserSessionState,
+    CommandResult,
+    GuestOS,
+    NetworkConfig,
+    SnapshotCapturePolicy,
+    SnapshotType,
+    VMConfig,
+    VMState,
+    WorkspaceMount,
+)
+
+if TYPE_CHECKING:
+    from celesto.computer import _ComputerSandbox
+
+
+def _make_vm_info(
+    vm_id: str = "vm-abc123",
+    status: VMState = VMState.RUNNING,
+    guest_ip: str = "172.16.0.2",
+    ssh_host_port: int | None = 2200,
+    pid: int | None = 12345,
+    preset: str | None = None,
+    workspace_mounts: list[WorkspaceMount] | None = None,
+) -> MagicMock:
+    """Build a lightweight VMInfo-like mock for list tests."""
+    vm = MagicMock()
+    vm.vm_id = vm_id
+    vm.status = status
+    vm.pid = pid
+    vm.config.preset = preset
+    vm.config.workspace_mounts = workspace_mounts or []
+    if guest_ip:
+        vm.network = MagicMock(spec=NetworkConfig)
+        vm.network.guest_ip = guest_ip
+        vm.network.ssh_host_port = ssh_host_port
+        vm.network.mode = "nat"
+        vm.network.bridge = None
+    else:
+        vm.network = None
+    return vm
+
+
+def _make_vm_with_stale_mount(
+    tmp_path: Path,
+    *,
+    vm_id: str = "vm-abc123",
+    status: VMState = VMState.RUNNING,
+) -> tuple[MagicMock, Path]:
+    """Build a VMInfo mock whose workspace mount points at a now-deleted folder.
+
+    The mount is a real ``WorkspaceMount`` (not a loose ``MagicMock()``) so
+    if ``WorkspaceMount`` ever renames its public attributes, these tests
+    fail loudly instead of silently spoofing the API.
+
+    Returns ``(vm_info_mock, missing_host_path)``.
+    """
+    ws_dir = tmp_path / f"{vm_id}-deleted-worktree"
+    ws_dir.mkdir()
+    mount = WorkspaceMount(host_path=ws_dir)
+    ws_dir.rmdir()
+    vm = _make_vm_info(vm_id, status, workspace_mounts=[mount])
+    return vm, mount.host_path
+
+
+def _make_snapshot_info(
+    snapshot_id: str = "snap-001",
+    vm_id: str = "vm001",
+    *,
+    backend: str = "firecracker",
+    restored: bool = False,
+    restored_vm_id: str | None = None,
+) -> MagicMock:
+    """Build a lightweight SnapshotInfo-like mock for CLI tests."""
+    snapshot = MagicMock()
+    snapshot.snapshot_id = snapshot_id
+    snapshot.vm_id = vm_id
+    snapshot.backend = backend
+    snapshot.snapshot_type = SnapshotType.FULL
+    snapshot.restored = restored
+    snapshot.restored_vm_id = restored_vm_id
+    snapshot.created_at = datetime(2026, 4, 3, 12, 0, tzinfo=UTC)
+    snapshot.artifacts = MagicMock()
+    snapshot.artifacts.state_path = Path(f"/tmp/{snapshot_id}/vmstate.bin")
+    snapshot.artifacts.memory_path = Path(f"/tmp/{snapshot_id}/mem.bin")
+    snapshot.artifacts.disk_path = Path(f"/tmp/{snapshot_id}/disk.ext4")
+    return snapshot
+
+
+def test_top_level_help_mentions_json_for_agents() -> None:
+    """Command help should describe the machine-readable JSON mode."""
+    from click.testing import CliRunner
+
+    from celesto.cli.main import build_cli
+
+    result = CliRunner().invoke(build_cli(), ["sandbox", "create", "--help"])
+
+    assert result.exit_code == 0
+    assert "--json" in result.output
+    assert "Output a JSON envelope" in result.output
+
+
+def test_create_help_describes_backend_specific_guest_default(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Create help should describe the OS option and its auto-detected default."""
+    ret = main(["sandbox", "create", "--help"])
+
+    assert ret == 0
+    help_text = capsys.readouterr().out
+    assert "Operating system image" in help_text
+    assert "auto-detected" in help_text
+
+
+def test_sandbox_help_describes_all_commands(capsys: pytest.CaptureFixture[str]) -> None:
+    """Sandbox help should explain every command in plain language."""
+    ret = main(["sandbox", "--help"])
+
+    assert ret == 0
+    help_text = capsys.readouterr().out
+    for description in [
+        "Create a minimal computer; add --desktop for a Linux desktop.",
+        "Delete one or more computers.",
+        "Manage a computer's environment variables.",
+        "Copy files into or out of a computer.",
+        "Show details about a computer.",
+        "List your computers.",
+        "Pause a running computer.",
+        "Manage port forwarding for a computer.",
+        "Resume a paused computer.",
+        "Save and restore computer state.",
+        "Open a fast shell in a computer.",
+        "Open an SSH shell in a computer.",
+        "Start a stopped computer.",
+        "Stop a running computer.",
+    ]:
+        assert description in help_text
+
+
+def test_all_commands_have_short_descriptions() -> None:
+    """Every Click command should have text in parent command help."""
+    missing: list[str] = []
+
+    def walk(command: click.Command, path: list[str]) -> None:
+        if not isinstance(command, click.Group):
+            return
+
+        for name, child in command.commands.items():
+            child_path = [*path, name]
+            if not child.get_short_help_str(limit=120):
+                missing.append(" ".join(child_path))
+            walk(child, child_path)
+
+    walk(build_cli(), [])
+
+    assert missing == []
+
+
+def test_new_root_commands_are_resource_groups() -> None:
+    root = build_cli().commands
+    existing_flat_commands = {"completion", "doctor", "images", "prune", "setup", "ui", "update"}
+    unexpected_flat_commands = {
+        name
+        for name, command in root.items()
+        if not isinstance(command, click.Group) and name not in existing_flat_commands
+    }
+
+    assert not unexpected_flat_commands, "Register new commands beneath a resource group"
+
+
+def test_root_resource_groups_have_no_new_aliases() -> None:
+    names_by_group: dict[click.Group, set[str]] = {}
+    for name, command in build_cli().commands.items():
+        if isinstance(command, click.Group):
+            names_by_group.setdefault(command, set()).add(name)
+
+    aliases = {frozenset(names) for names in names_by_group.values() if len(names) > 1}
+    assert aliases == {frozenset({"computer", "sandbox"})}
+
+
+def test_json_error_preserves_empty_details(capsys: pytest.CaptureFixture[str]) -> None:
+    """Explicit empty error details should survive JSON normalization."""
+    from celesto.cli.output import emit_json
+
+    emit_json(
+        "sandbox.test",
+        1,
+        error={"code": "invalid_input", "message": "Bad input.", "details": []},
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["details"] == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["sandbox", "list", "--all", "--status", "running"],
+            ["celesto computer list --all", "celesto computer list --status running"],
+        ),
+        (
+            ["sandbox", "delete", "my-sandbox", "--all"],
+            ["celesto computer delete my-computer", "celesto computer delete --all --force"],
+        ),
+        (
+            ["sandbox", "delete"],
+            ["celesto computer delete my-computer", "celesto computer delete --all --force"],
+        ),
+        (
+            ["browser", "stop"],
+            ["celesto browser stop browser-id", "celesto browser stop --all"],
+        ),
+        (
+            ["browser", "stop", "browser-id", "--all"],
+            ["celesto browser stop browser-id", "celesto browser stop --all"],
+        ),
+    ],
+)
+def test_usage_errors_include_recovery_commands(
+    argv: list[str],
+    expected: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Click usage errors should name concrete recovery commands."""
+    ret = main(argv)
+
+    assert ret == 2
+    err = capsys.readouterr().err
+    for text in expected:
+        assert text in err
+
+
+class TestCliEnv:
+    """Tests for `celesto sandbox env` subcommands."""
+
+    @pytest.fixture
+    def mock_vm_cls(self) -> Generator[MagicMock, None, None]:
+        with patch("celesto.facade.Celesto") as m:
+            yield m
+
+    def _setup_vm(self, mock_vm_cls: MagicMock, vm_id: str = "vm001") -> MagicMock:
+        vm = MagicMock()
+        vm.vm_id = vm_id
+        mock_vm_cls.from_id.return_value = vm
+        return vm
+
+    def test_env_set_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test `celesto sandbox env set` success path."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.set_env_vars.return_value = ["FOO"]
+
+        ret = main(["sandbox", "env", "set", "vm001", "FOO=bar"])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="root",
+            ssh_key_path=None,
+            comm_channel=None,
+            state_manager=ANY,
+        )
+        vm.set_env_vars.assert_called_once_with({"FOO": "bar"})
+        vm.close.assert_called_once()
+        assert "Set 1 env var(s)" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("channel", ["ssh", "vsock"])
+    def test_env_set_passes_comm_channel(
+        self,
+        mock_vm_cls: MagicMock,
+        channel: str,
+    ) -> None:
+        """`--comm-channel` is forwarded to Celesto.from_id."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.set_env_vars.return_value = ["FOO"]
+
+        ret = main(["sandbox", "env", "set", "vm001", "FOO=bar", "--comm-channel", channel])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="root",
+            ssh_key_path=None,
+            comm_channel=channel,
+            state_manager=ANY,
+        )
+
+    def test_env_set_multiple(
+        self,
+        mock_vm_cls: MagicMock,
+    ) -> None:
+        """Test `celesto sandbox env set` with multiple variables."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.set_env_vars.return_value = ["A", "B"]
+
+        ret = main(["sandbox", "env", "set", "vm001", "A=1", "B=2"])
+
+        assert ret == 0
+        vm.set_env_vars.assert_called_once_with({"A": "1", "B": "2"})
+
+    def test_env_set_malformed_pair_fails(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test execution fails on malformed key=value pair."""
+        ret = main(["sandbox", "env", "set", "vm001", "BADPAIR"])
+
+        assert ret == 1
+        mock_vm_cls.from_id.assert_not_called()
+        assert "malformed pair" in capsys.readouterr().err
+
+    def test_env_unset_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test `celesto sandbox env unset` success path."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.unset_env_vars.return_value = {"FOO": "bar"}
+
+        ret = main(["sandbox", "env", "unset", "vm001", "FOO"])
+
+        assert ret == 0
+        vm.unset_env_vars.assert_called_once_with(["FOO"])
+        assert "Removed 1 env var(s)" in capsys.readouterr().out
+
+    def test_env_list_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test `celesto sandbox env list` success path (masked by default)."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.list_env_vars.return_value = {"FOO": "bar", "SECRET": "xyz"}
+
+        ret = main(["sandbox", "env", "list", "vm001"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "FOO" in out
+        assert "SECRET" in out
+        assert "****" in out
+        assert "bar" not in out  # Values hidden
+
+    def test_env_list_show_values(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test `celesto sandbox env list --show-values` reveals values."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.list_env_vars.return_value = {"FOO": "bar"}
+
+        ret = main(["sandbox", "env", "list", "vm001", "--show-values"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "FOO" in out
+        assert "bar" in out
+
+    def test_env_set_json(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox env set --json` should emit the shared envelope."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.set_env_vars.return_value = ["FOO"]
+
+        ret = main(["sandbox", "env", "set", "vm001", "FOO=bar", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.env.set"
+        assert payload["ok"] is True
+        assert payload["data"]["vm_id"] == "vm001"
+        assert payload["data"]["requested_keys"] == ["FOO"]
+        assert payload["data"]["present_keys"] == ["FOO"]
+        assert "source /etc/profile.d/celesto_env.sh" in payload["data"]["reload_hint"]
+
+    def test_env_unset_json(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox env unset --json` should emit removed and missing keys."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.unset_env_vars.return_value = {"FOO": "bar"}
+
+        ret = main(["sandbox", "env", "unset", "vm001", "FOO", "MISSING", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.env.unset"
+        assert payload["data"]["removed_keys"] == ["FOO"]
+        assert payload["data"]["missing_keys"] == ["MISSING"]
+
+    def test_env_list_json_masked(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox env list --json` should mask values by default."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.list_env_vars.return_value = {"FOO": "bar"}
+
+        ret = main(["sandbox", "env", "list", "vm001", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.env.list"
+        assert payload["data"]["masked"] is True
+        assert payload["data"]["variables"] == {"FOO": "****"}
+
+    def test_env_list_json_show_values(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox env list --json --show-values` should reveal values."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.list_env_vars.return_value = {"FOO": "bar"}
+
+        ret = main(["sandbox", "env", "list", "vm001", "--show-values", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["masked"] is False
+        assert payload["data"]["variables"] == {"FOO": "bar"}
+
+    def test_explicit_ssh_key_args(
+        self,
+        mock_vm_cls: MagicMock,
+    ) -> None:
+        """Test passing explicit SSH key and user via CLI args."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.list_env_vars.return_value = {}
+
+        main(
+            [
+                "sandbox",
+                "env",
+                "list",
+                "vm001",
+                "--ssh-key",
+                "/custom/key",
+                "--ssh-user",
+                "custom-user",
+            ]
+        )
+
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="custom-user",
+            ssh_key_path="/custom/key",
+            comm_channel=None,
+            state_manager=ANY,
+        )
+
+    def test_vm_lookup_failure_prints_error(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test handling of VM lookup failure."""
+        mock_vm_cls.from_id.side_effect = Exception("Computer not found")
+
+        ret = main(["sandbox", "env", "list", "missing-vm"])
+
+        assert ret == 1
+        assert "Error: Computer not found" in capsys.readouterr().err
+
+    def test_vm_no_network_prints_error(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Test handling of env operation failure from facade."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.list_env_vars.side_effect = Exception("Computer has no network configuration")
+
+        ret = main(["sandbox", "env", "list", "vm001"])
+
+        assert ret == 1
+        assert "no network configuration" in capsys.readouterr().err
+        vm.close.assert_called_once()
+
+
+class TestCliFile:
+    """Tests for `celesto sandbox file` subcommands."""
+
+    @pytest.fixture
+    def mock_vm_cls(self) -> Generator[MagicMock, None, None]:
+        with patch("celesto.facade.Celesto") as m:
+            yield m
+
+    def test_file_upload_success(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox file upload` should copy a local file into a sandbox."""
+        source = tmp_path / "note.txt"
+        source.write_text("hello")
+        vm = MagicMock()
+        vm.upload_file.return_value = "/tmp/note.txt"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "file", "upload", "vm001", str(source), "/tmp/"])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="root",
+            ssh_key_path=None,
+            comm_channel=None,
+            state_manager=ANY,
+        )
+        vm.upload_file.assert_called_once_with(
+            str(source),
+            "/tmp/",
+            make_dirs=True,
+        )
+        vm.close.assert_called_once()
+        assert "Uploaded" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("channel", ["ssh", "vsock"])
+    def test_file_upload_passes_comm_channel(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        channel: str,
+    ) -> None:
+        """`--comm-channel` is forwarded to Celesto.from_id."""
+        source = tmp_path / "note.txt"
+        source.write_text("hello")
+        vm = MagicMock()
+        vm.upload_file.return_value = "/tmp/note.txt"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(
+            ["sandbox", "file", "upload", "vm001", str(source), "/tmp/", "--comm-channel", channel]
+        )
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="root",
+            ssh_key_path=None,
+            comm_channel=channel,
+            state_manager=ANY,
+        )
+
+    def test_file_upload_json(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox file upload --json` should emit the upload destination."""
+        source = tmp_path / "note.txt"
+        source.write_text("hello")
+        vm = MagicMock()
+        vm.upload_file.return_value = "/tmp/note.txt"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "file", "upload", "vm001", str(source), "/tmp/", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.file.upload"
+        assert payload["ok"] is True
+        assert payload["data"]["vm_id"] == "vm001"
+        assert payload["data"]["local_path"] == str(source)
+        assert payload["data"]["guest_path"] == "/tmp/note.txt"
+
+    def test_file_upload_can_skip_directory_creation(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """`--no-create-dirs` should pass make_dirs=False."""
+        source = tmp_path / "note.txt"
+        source.write_text("hello")
+        vm = MagicMock()
+        vm.upload_file.return_value = "/tmp/note.txt"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(
+            ["sandbox", "file", "upload", "vm001", str(source), "/tmp/note.txt", "--no-create-dirs"]
+        )
+
+        assert ret == 0
+        vm.upload_file.assert_called_once_with(
+            str(source),
+            "/tmp/note.txt",
+            make_dirs=False,
+        )
+
+    def test_file_upload_closes_vm_on_failure(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """If `upload_file` raises, the CLI must still close the VM and return nonzero."""
+        source = tmp_path / "note.txt"
+        source.write_text("hello")
+        vm = MagicMock()
+        vm.upload_file.side_effect = RuntimeError("boom")
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "file", "upload", "vm001", str(source), "/tmp/"])
+
+        assert ret != 0
+        vm.close.assert_called_once()
+
+    def test_file_download_success(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox file download` should copy a guest file to the host."""
+        destination = tmp_path / "note.txt"
+        vm = MagicMock()
+        vm.download_file.return_value = str(destination)
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "file", "download", "vm001", "/tmp/note.txt", str(destination)])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="root",
+            ssh_key_path=None,
+            comm_channel=None,
+            state_manager=ANY,
+        )
+        vm.download_file.assert_called_once_with(
+            "/tmp/note.txt",
+            str(destination),
+            make_dirs=True,
+        )
+        vm.close.assert_called_once()
+        assert "Downloaded" in capsys.readouterr().out
+
+    def test_file_download_json(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox file download --json` should emit the resolved local path."""
+        destination = tmp_path / "note.txt"
+        vm = MagicMock()
+        vm.download_file.return_value = str(destination)
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(
+            ["sandbox", "file", "download", "vm001", "/tmp/note.txt", str(tmp_path) + "/", "--json"]
+        )
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.file.download"
+        assert payload["ok"] is True
+        assert payload["data"]["vm_id"] == "vm001"
+        assert payload["data"]["guest_path"] == "/tmp/note.txt"
+        assert payload["data"]["local_path"] == str(destination)
+
+    def test_file_download_can_skip_directory_creation(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """`--no-create-dirs` should pass make_dirs=False."""
+        destination = tmp_path / "note.txt"
+        vm = MagicMock()
+        vm.download_file.return_value = str(destination)
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(
+            [
+                "sandbox",
+                "file",
+                "download",
+                "vm001",
+                "/tmp/note.txt",
+                str(destination),
+                "--no-create-dirs",
+            ]
+        )
+
+        assert ret == 0
+        vm.download_file.assert_called_once_with(
+            "/tmp/note.txt",
+            str(destination),
+            make_dirs=False,
+        )
+
+    def test_file_download_closes_vm_on_failure(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """If `download_file` raises, the CLI must still close the VM and return nonzero."""
+        vm = MagicMock()
+        vm.download_file.side_effect = RuntimeError("boom")
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(
+            ["sandbox", "file", "download", "vm001", "/tmp/note.txt", str(tmp_path / "out.txt")]
+        )
+
+        assert ret != 0
+        vm.close.assert_called_once()
+
+
+class TestCliCreate:
+    """Tests for `celesto sandbox create`."""
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.runtime.backends.platform.system", return_value="Darwin")
+    def test_create_auto_generated_name(
+        self,
+        _: MagicMock,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox create` should auto-generate a VM name when omitted."""
+        monkeypatch.delenv("CELESTO_BACKEND", raising=False)
+        config = MagicMock(vm_id="vm-a1b2c3d4")
+        mock_build_auto_config.return_value = (config, "/tmp/id_ed25519")
+
+        vm = MagicMock()
+        vm.vm_id = "vm-a1b2c3d4"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        ret = main(["sandbox", "create"])
+
+        assert ret == 0
+        mock_build_auto_config.assert_called_once_with(
+            vm_name=None,
+            os=None,
+            backend=None,
+            qemu_machine="auto",
+            memory=None,
+            disk_size_mib=4096,
+            ssh_key_path=None,
+            on_download=ANY,
+            clipboard=True,
+        )
+        mock_vm_cls.assert_called_once_with(
+            config,
+            ssh_key_path="/tmp/id_ed25519",
+            mounts=None,
+            writable_mounts=False,
+            state_manager=ANY,
+        )
+        vm.start.assert_called_once_with(boot_timeout=30.0, on_progress=ANY)
+        vm.wait_for_ready.assert_called_once_with(timeout=30.0, on_progress=ANY)
+        vm.wait_for_ssh.assert_not_called()
+        vm.close.assert_called_once()
+        out = capsys.readouterr().out
+        assert "Created computer 'vm-a1b2c3d4'." in out
+        assert "OS" in out
+        assert "ubuntu" in out
+        assert "Started" in out
+        assert "celesto computer shell vm-a1b2c3d4" in out
+        assert "celesto computer ssh vm-a1b2c3d4" in out
+        assert "celesto computer info vm-a1b2c3d4" in out
+        assert "Backend" not in out
+        assert "IP Address" not in out
+        assert "SSH Port" not in out
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.runtime.backends.platform.system", return_value="Darwin")
+    def test_create_success(
+        self,
+        _: MagicMock,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox create` should build, start, and report a named VM."""
+        monkeypatch.delenv("CELESTO_BACKEND", raising=False)
+        config = MagicMock(vm_id="project-spacex")
+        mock_build_auto_config.return_value = (config, "/tmp/id_ed25519")
+
+        vm = MagicMock()
+        vm.vm_id = "project-spacex"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--name",
+                "project-spacex",
+                "--memory",
+                "1024",
+                "--disk-size",
+                "2048",
+                "--backend",
+                "qemu",
+                "--qemu-machine",
+                "q35",
+                "--boot-timeout",
+                "45",
+            ]
+        )
+
+        assert ret == 0
+        mock_build_auto_config.assert_called_once_with(
+            vm_name="project-spacex",
+            os=None,
+            backend="qemu",
+            qemu_machine="q35",
+            memory=1024,
+            disk_size_mib=2048,
+            ssh_key_path=None,
+            on_download=ANY,
+            clipboard=True,
+        )
+        mock_vm_cls.assert_called_once_with(
+            config,
+            ssh_key_path="/tmp/id_ed25519",
+            mounts=None,
+            writable_mounts=False,
+            state_manager=ANY,
+        )
+        vm.start.assert_called_once_with(boot_timeout=45.0, on_progress=ANY)
+        vm.wait_for_ready.assert_called_once_with(timeout=45.0, on_progress=ANY)
+        vm.wait_for_ssh.assert_not_called()
+        vm.stop.assert_not_called()
+        vm.delete.assert_not_called()
+        vm.close.assert_called_once()
+        out = capsys.readouterr().out
+        assert "Created computer 'project-spacex'." in out
+        assert "OS" in out
+        assert "ubuntu" in out
+        assert "Started" in out
+        assert "celesto computer shell project-spacex" in out
+        assert "celesto computer ssh project-spacex" in out
+        assert "celesto computer info project-spacex" in out
+        assert "Backend" not in out
+        assert "172.16.0.2" not in out
+        assert "2200" not in out
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.runtime.backends.platform.system", return_value="Darwin")
+    def test_create_explicit_ssh_waits_for_ssh(
+        self,
+        _: MagicMock,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """`celesto sandbox create --comm-channel ssh` preserves the SSH-ready contract."""
+        monkeypatch.delenv("CELESTO_BACKEND", raising=False)
+        config = MagicMock(vm_id="project-spacex")
+        mock_build_auto_config.return_value = (config, "/tmp/id_ed25519")
+
+        vm = MagicMock()
+        vm.vm_id = "project-spacex"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        ret = main(["sandbox", "create", "--name", "project-spacex", "--comm-channel", "ssh"])
+
+        assert ret == 0
+        mock_vm_cls.assert_called_once_with(
+            config,
+            ssh_key_path="/tmp/id_ed25519",
+            comm_channel="ssh",
+            mounts=None,
+            writable_mounts=False,
+            state_manager=ANY,
+        )
+        vm.start.assert_called_once_with(boot_timeout=30.0, on_progress=ANY)
+        vm.wait_for_ssh.assert_called_once_with(timeout=30.0, on_progress=ANY)
+        vm.wait_for_ready.assert_not_called()
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.runtime.backends.platform.system", return_value="Darwin")
+    def test_create_success_with_short_name_flag(
+        self,
+        _: MagicMock,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """`celesto sandbox create -n ...` should behave the same as `--name`."""
+        monkeypatch.delenv("CELESTO_BACKEND", raising=False)
+        config = MagicMock(vm_id="computer")
+        mock_build_auto_config.return_value = (config, "/tmp/id_ed25519")
+
+        vm = MagicMock()
+        vm.vm_id = "computer"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        ret = main(["sandbox", "create", "-n", "computer"])
+
+        assert ret == 0
+        mock_build_auto_config.assert_called_once_with(
+            vm_name="computer",
+            os=None,
+            backend=None,
+            qemu_machine="auto",
+            memory=None,
+            disk_size_mib=4096,
+            ssh_key_path=None,
+            on_download=ANY,
+            clipboard=True,
+        )
+        mock_vm_cls.assert_called_once_with(
+            config,
+            ssh_key_path="/tmp/id_ed25519",
+            mounts=None,
+            writable_mounts=False,
+            state_manager=ANY,
+        )
+        vm.start.assert_called_once_with(boot_timeout=30.0, on_progress=ANY)
+        vm.wait_for_ready.assert_called_once_with(timeout=30.0, on_progress=ANY)
+        vm.wait_for_ssh.assert_not_called()
+        vm.close.assert_called_once()
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.runtime.backends.platform.system", return_value="Darwin")
+    def test_create_json(
+        self,
+        _: MagicMock,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox create --json` should emit the shared envelope."""
+        monkeypatch.delenv("CELESTO_BACKEND", raising=False)
+        config = MagicMock(vm_id="project-spacex")
+        mock_build_auto_config.return_value = (config, "/tmp/id_ed25519")
+
+        vm = MagicMock()
+        vm.vm_id = "project-spacex"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        ret = main(["sandbox", "create", "--name", "project-spacex", "--json"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "Preparing ubuntu operating system image" not in out
+        payload = json.loads(out)
+        assert payload["command"] == "sandbox.create"
+        assert payload["data"]["vm"]["name"] == "project-spacex"
+        assert payload["data"]["vm"]["os"] == "ubuntu"
+        assert payload["data"]["vm"]["started_at"]
+        assert payload["data"]["next"]["shell_command"] == "celesto computer shell project-spacex"
+        assert payload["data"]["next"]["ssh_command"] == "celesto computer ssh project-spacex"
+        assert payload["data"]["next"]["info_command"] == "celesto computer info project-spacex"
+        assert payload["data"]["warnings"] == []
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    def test_create_bridge_does_not_recommend_unsupported_ssh(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        config = MagicMock(vm_id="bridge-demo")
+        mock_build_auto_config.return_value = (config, "/tmp/id_ed25519")
+        vm = MagicMock(vm_id="bridge-demo")
+        vm.info.status = VMState.RUNNING
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.mode = "bridge"
+        mock_vm_cls.return_value = vm
+
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--name",
+                "bridge-demo",
+                "--network",
+                "bridge",
+                "--bridge",
+                "br10",
+                "--json",
+            ]
+        )
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["next"]["shell_command"] == ("celesto computer shell bridge-demo")
+        assert payload["data"]["next"]["ssh_command"] is None
+        assert "celesto computer shell bridge-demo" in payload["data"]["warnings"][0]
+
+    @patch("celesto.facade.platform.machine", return_value="x86_64")
+    @patch("celesto.facade.build_seed_iso")
+    @patch("celesto.facade.ImageManager")
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.utils.ensure_ssh_key")
+    @patch("celesto.images.published.ensure_published_image")
+    def test_create_ubuntu_qemu_uses_published_image_config(
+        self,
+        mock_ensure_published: MagicMock,
+        mock_ensure_ssh_key: MagicMock,
+        mock_vm_cls: MagicMock,
+        mock_image_manager_cls: MagicMock,
+        mock_build_seed_iso: MagicMock,
+        _mock_machine: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """`create --os ubuntu --backend qemu` should use the published Ubuntu rootfs."""
+        from celesto.images.manager import LocalImage
+
+        kernel = tmp_path / "vmlinuz.image"
+        rootfs = tmp_path / "ubuntu-rootfs.ext4"
+        private_key = tmp_path / "id_ed25519"
+        public_key = tmp_path / "id_ed25519.pub"
+        kernel.touch()
+        rootfs.touch()
+        private_key.touch()
+        public_key.write_text("ssh-ed25519 AAAAExampleKey test@host\n")
+        mock_ensure_ssh_key.return_value = (private_key, public_key)
+        mock_ensure_published.return_value = LocalImage(
+            name="ubuntu-qemu", kernel_path=kernel, rootfs_path=rootfs
+        )
+
+        vm = MagicMock()
+        vm.vm_id = "project-spacex"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        # This test covers config building, not host hypervisor detection, so
+        # make QEMU look installed and let the real preflight pass through.
+        with (
+            patch(
+                "celesto.runtime.backends._qemu_system_binary", return_value="qemu-system-x86_64"
+            ),
+            patch("celesto.runtime.backends._qemu_img_present", return_value=True),
+        ):
+            ret = main(
+                [
+                    "sandbox",
+                    "create",
+                    "--name",
+                    "project-spacex",
+                    "--os",
+                    "ubuntu",
+                    "--backend",
+                    "qemu",
+                    "--json",
+                ]
+            )
+
+        assert ret == 0
+        preset, arch, vmm, os_ = mock_ensure_published.call_args.args
+        assert (preset, arch, vmm, os_) == ("ubuntu", "amd64", "qemu", "ubuntu")
+        created_config = mock_vm_cls.call_args.args[0]
+        assert isinstance(created_config, VMConfig)
+        assert created_config.guest_os is GuestOS.UBUNTU
+        assert created_config.kernel_path == kernel
+        assert created_config.rootfs_path == rootfs
+        assert created_config.rootfs_format == "raw-ext4"
+        assert created_config.extra_drives == []
+        assert "init=/init" in created_config.boot_args
+        mock_image_manager_cls.assert_not_called()
+        mock_build_seed_iso.assert_not_called()
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    def test_create_alpine_does_not_get_disk_size_default(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The 4096 MiB CLI default only applies to debian/ubuntu, not alpine."""
+        monkeypatch.delenv("CELESTO_BACKEND", raising=False)
+        mock_build_auto_config.return_value = (MagicMock(vm_id="vm"), "/tmp/id_ed25519")
+        vm = MagicMock()
+        vm.vm_id = "vm"
+        vm.info.config.backend = "firecracker"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "172.16.0.2"
+        vm.info.network.ssh_host_port = 2200
+        mock_vm_cls.return_value = vm
+
+        ret = main(["sandbox", "create", "--os", "alpine", "--json"])
+
+        assert ret == 0
+        mock_build_auto_config.assert_called_once_with(
+            vm_name=None,
+            os="alpine",
+            backend=None,
+            qemu_machine="auto",
+            memory=None,
+            disk_size_mib=None,
+            ssh_key_path=None,
+            clipboard=True,
+        )
+        vm.start.assert_called_once_with(boot_timeout=30.0)
+        vm.wait_for_ready.assert_called_once_with(timeout=30.0, on_progress=None)
+        vm.wait_for_ssh.assert_not_called()
+        vm.close.assert_called_once()
+
+    @patch("celesto.facade._build_auto_config")
+    @patch("celesto.facade.Celesto")
+    def test_create_duplicate_name_failure(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_build_auto_config: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Duplicate VM names should fail cleanly."""
+        mock_build_auto_config.return_value = (MagicMock(vm_id="project-spacex"), "/tmp/id_ed25519")
+        mock_vm_cls.side_effect = Exception("Computer 'project-spacex' already exists")
+
+        ret = main(["sandbox", "create", "--name", "project-spacex"])
+
+        assert ret == 1
+        assert "already exists" in capsys.readouterr().err
+
+    @patch("celesto.facade._build_auto_config")
+    def test_create_invalid_name_failure(
+        self,
+        mock_build_auto_config: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Invalid VM IDs should be reported to the user."""
+        mock_build_auto_config.side_effect = Exception("1 validation error for VMConfig")
+
+        ret = main(["sandbox", "create", "--name", "Project SpaceX"])
+
+        assert ret == 1
+        assert "validation error" in capsys.readouterr().err
+
+    @patch("celesto.facade._build_auto_config")
+    def test_create_image_build_failure(
+        self,
+        mock_build_auto_config: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Image build failures should surface actionable output."""
+        mock_build_auto_config.side_effect = Exception("Docker is required to build images")
+
+        ret = main(["sandbox", "create", "--name", "project-spacex"])
+
+        assert ret == 1
+        assert "Docker is required" in capsys.readouterr().err
+
+    def test_create_invalid_os_choice(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Click should reject unsupported guest OS values."""
+        ret = main(["sandbox", "create", "--os", "fedora"])
+
+        assert ret == 2
+        assert "Invalid value for '--os'" in capsys.readouterr().err
+
+
+class TestCliBridgeCheck:
+    """Tests for the read-only bridge preflight command."""
+
+    @patch("celesto.host.network.NetworkManager.inspect_bridge")
+    def test_bridge_check_json_uses_shared_envelope(
+        self,
+        inspect_bridge: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from celesto.host.network import BridgeInspection
+
+        inspect_bridge.return_value = BridgeInspection("br10", True)
+
+        assert main(["bridge", "check", "br10", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "bridge.check"
+        assert payload["exit_code"] == 0
+        assert payload["data"] == {"bridge": "br10", "ok": True, "reason": None}
+
+
+class TestCliCreateImage:
+    """Tests for `celesto sandbox create --image`."""
+
+    @patch("celesto.cli.main._build_and_boot_with_progress")
+    def test_s3_human_create_propagates_bridge_options(
+        self,
+        mock_build_and_boot: MagicMock,
+    ) -> None:
+        vm = _make_vm_info(vm_id="bridge-s3", status=VMState.RUNNING)
+        facade = MagicMock(vm_id="bridge-s3", info=vm)
+        mock_build_and_boot.return_value = facade
+
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--image",
+                "s3://bucket/images/test/",
+                "--network",
+                "bridge",
+                "--bridge",
+                "br10",
+            ]
+        )
+
+        assert ret == 0
+        assert mock_build_and_boot.call_args.kwargs["network_mode"] == "bridge"
+        assert mock_build_and_boot.call_args.kwargs["bridge_name"] == "br10"
+        facade.close.assert_called_once()
+
+    def test_s3_image_with_os_still_rejected_at_runtime(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """S3 image + --os surfaces a one-sentence CLI error."""
+        ret = main(["sandbox", "create", "--image", "s3://bucket/img/", "--os", "alpine"])
+        assert ret == 1
+        err = capsys.readouterr().err
+        assert "--image (S3) and --os are mutually exclusive" in err
+
+    def test_image_with_disk_size_is_rejected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """--disk-size has no effect on prebuilt S3 images and must be rejected."""
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--image",
+                "s3://bucket/img/",
+                "--disk-size",
+                "8192",
+            ]
+        )
+
+        assert ret == 1
+        err = capsys.readouterr().err
+        assert "--disk-size is incompatible with --image" in err
+
+
+class TestCliCreateWindows:
+    """Tests for `celesto sandbox create --os windows` routing."""
+
+    def test_windows_backend_explicit_firecracker_rejected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox create --os windows --backend firecracker` fails cleanly."""
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--os",
+                "windows",
+                "--image",
+                "/tmp/win11.qcow2",
+                "--backend",
+                "firecracker",
+            ]
+        )
+        assert ret == 1
+        err = capsys.readouterr().err
+        assert "--os windows requires --backend qemu" in err
+        assert "firecracker" in err
+
+    def test_windows_backend_explicit_libkrun_rejected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """libkrun + Windows also fails with the same shape of error."""
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--os",
+                "windows",
+                "--image",
+                "/tmp/win11.qcow2",
+                "--backend",
+                "libkrun",
+            ]
+        )
+        assert ret == 1
+        err = capsys.readouterr().err
+        assert "--os windows requires --backend qemu" in err
+
+    def test_windows_without_image_surfaces_plain_english_error(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox create --os windows` (no --image) fires the facade error."""
+        ret = main(["sandbox", "create", "--os", "windows"])
+        assert ret == 1
+        err = capsys.readouterr().err
+        assert "Windows guests need a pre-installed disk image" in err
+
+    @patch("celesto.facade._build_local_image_config")
+    @patch("celesto.facade.Celesto")
+    def test_windows_auto_selects_qemu_backend_and_routes_local_image(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_build_local: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """`--os windows --image PATH` auto-picks qemu and uses the local builder."""
+        disk = tmp_path / "win11.qcow2"
+        disk.touch()
+
+        config = MagicMock(vm_id="win-vm-1")
+        mock_build_local.return_value = (config, None)
+
+        vm = MagicMock()
+        vm.vm_id = "win-vm-1"
+        vm.info.config.backend = "qemu"
+        vm.info.network = MagicMock(spec=NetworkConfig)
+        vm.info.network.guest_ip = "10.0.2.15"
+        vm.info.network.ssh_host_port = 2222
+        mock_vm_cls.return_value = vm
+
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--name",
+                "win-vm-1",
+                "--os",
+                "windows",
+                "--image",
+                str(disk),
+                "--json",
+            ]
+        )
+        assert ret == 0
+        # The facade builder was called with the Windows-flavoured kwargs and
+        # the auto-picked qemu backend.
+        mock_build_local.assert_called_once_with(
+            image=str(disk),
+            os_input="windows",
+            backend="qemu",
+            qemu_machine="auto",
+            memory=None,
+            ssh_key_path=None,
+            vm_name="win-vm-1",
+        )
+
+    @patch("celesto.cli.main._run_create", return_value=0)
+    def test_windows_with_explicit_backend_qemu_is_accepted(
+        self,
+        mock_run_create: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """`--os windows --backend qemu` parses without error."""
+        ret = main(
+            [
+                "sandbox",
+                "create",
+                "--os",
+                "windows",
+                "--image",
+                str(tmp_path / "win11.qcow2"),
+                "--backend",
+                "qemu",
+            ]
+        )
+
+        assert ret == 0
+        args = mock_run_create.call_args.args[0]
+        assert args.os == "windows"
+        assert args.backend == "qemu"
+
+
+class TestCliWindowsBuildImage:
+    """Tests for `celesto windows build-image`."""
+
+    @patch("celesto.cli.main._run_windows_build_image", return_value=0)
+    def test_build_image_flag_parsing(self, mock_run_windows: MagicMock, tmp_path: Path) -> None:
+        win = tmp_path / "Win11.iso"
+        virtio = tmp_path / "virtio-win.iso"
+        out = tmp_path / "win11.qcow2"
+        ret = main(
+            [
+                "windows",
+                "build-image",
+                "--iso",
+                str(win),
+                "--virtio-win-iso",
+                str(virtio),
+                "--output",
+                str(out),
+                "--username",
+                "ops",
+                "--password",
+                "Hunter2!",
+                "--hostname",
+                "ci-win",
+                "--edition",
+                "Windows 11 Enterprise",
+                "--disk-size",
+                "32768",
+                "--build-timeout",
+                "1200",
+            ]
+        )
+
+        assert ret == 0
+        args = mock_run_windows.call_args.args[0]
+        assert args.windows_iso == str(win)
+        assert args.virtio_win_iso == str(virtio)
+        assert args.output_qcow2 == str(out)
+        assert args.username == "ops"
+        assert args.password == "Hunter2!"
+        assert args.hostname == "ci-win"
+        assert args.edition == "Windows 11 Enterprise"
+        assert args.disk_size_mib == 32768
+        assert args.build_timeout_s == 1200
+
+    def test_build_image_requires_iso_and_virtio_and_output(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Missing required args returns Click usage exit code 2."""
+        ret = main(["windows", "build-image", "--iso", "/tmp/win.iso"])
+        assert ret == 2
+        err = capsys.readouterr().err
+        assert "--virtio-win-iso" in err or "--output" in err
+
+    @patch("celesto.windows.WindowsImageBuilder")
+    def test_build_image_invokes_builder_and_renders_success_panel(
+        self,
+        mock_builder_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        win = tmp_path / "Win11.iso"
+        virtio = tmp_path / "virtio-win.iso"
+        out = tmp_path / "out.qcow2"
+        win.touch()
+        virtio.touch()
+        # The builder writes the qcow2; simulate by touching it post-build.
+        out_built = MagicMock()
+        out_built.stat.return_value = MagicMock(st_size=12345)
+        out_built.configure_mock(**{"__str__.return_value": str(out)})
+        mock_builder = MagicMock()
+        mock_builder.build.return_value = out_built
+        mock_builder_cls.return_value = mock_builder
+
+        ret = main(
+            [
+                "windows",
+                "build-image",
+                "--iso",
+                str(win),
+                "--virtio-win-iso",
+                str(virtio),
+                "--output",
+                str(out),
+            ]
+        )
+        assert ret == 0
+        # Builder was constructed with the user's args, then build() ran.
+        kwargs = mock_builder_cls.call_args.kwargs
+        assert kwargs["windows_iso"] == win
+        assert kwargs["virtio_win_iso"] == virtio
+        mock_builder.build.assert_called_once()
+        # Success panel renders with its title.
+        out_text = capsys.readouterr().out
+        assert "Windows image ready" in out_text
+        # The panel shows the working Python path, not the CLI path that cannot
+        # accept Windows login credentials. The password is never leaked.
+        assert 'Celesto(os="windows"' in out_text
+        assert "celesto computer create --os windows" not in out_text
+        assert 'ssh_password="<hidden>"' in out_text
+        assert 'ssh_password="celesto"' not in out_text
+
+    @pytest.mark.parametrize("username", [r"DOMAIN\user", 'name"quoted'])
+    @patch("celesto.cli.main.console_stdout")
+    @patch("celesto.windows.WindowsImageBuilder")
+    def test_build_image_python_snippet_preserves_username(
+        self,
+        mock_builder_cls: MagicMock,
+        mock_console_stdout: MagicMock,
+        tmp_path: Path,
+        username: str,
+    ) -> None:
+        """The displayed Python snippet must preserve unusual Windows usernames."""
+        win = tmp_path / "Win11.iso"
+        virtio = tmp_path / "virtio-win.iso"
+        output = tmp_path / "out.qcow2"
+        win.touch()
+        virtio.touch()
+        mock_builder_cls.return_value.build.return_value = output
+
+        ret = main(
+            [
+                "windows",
+                "build-image",
+                "--iso",
+                str(win),
+                "--virtio-win-iso",
+                str(virtio),
+                "--output",
+                str(output),
+                "--username",
+                username,
+            ]
+        )
+
+        assert ret == 0
+        panel = mock_console_stdout.return_value.print.call_args.args[0]
+        assert isinstance(panel, Panel)
+        assert isinstance(panel.renderable, str)
+        rendered = Text.from_markup(panel.renderable).plain
+        snippet = next(line.strip() for line in rendered.splitlines() if "Celesto(" in line)
+        expression = ast.parse(snippet, mode="eval").body
+        assert isinstance(expression, ast.Call)
+        ssh_user = next(
+            keyword.value for keyword in expression.keywords if keyword.arg == "ssh_user"
+        )
+        assert ast.literal_eval(ssh_user) == username
+
+    @patch("celesto.windows.WindowsImageBuilder")
+    def test_build_image_json_mode_emits_envelope(
+        self,
+        mock_builder_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        win = tmp_path / "Win11.iso"
+        virtio = tmp_path / "virtio-win.iso"
+        out = tmp_path / "out.qcow2"
+        win.touch()
+        virtio.touch()
+        out_built = MagicMock()
+        out_built.stat.return_value = MagicMock(st_size=999)
+        out_built.configure_mock(**{"__str__.return_value": str(out)})
+        mock_builder = MagicMock()
+        mock_builder.build.return_value = out_built
+        mock_builder_cls.return_value = mock_builder
+
+        ret = main(
+            [
+                "windows",
+                "build-image",
+                "--iso",
+                str(win),
+                "--virtio-win-iso",
+                str(virtio),
+                "--output",
+                str(out),
+                "--json",
+            ]
+        )
+        assert ret == 0
+        mock_builder.build.assert_called_once()
+        out_text = capsys.readouterr().out
+        assert '"ok": true' in out_text
+        assert '"command": "windows.build-image"' in out_text
+        assert '"output_qcow2"' in out_text
+
+
+class TestCliStop:
+    """Tests for `celesto sandbox stop`."""
+
+    @patch("celesto.facade.Celesto")
+    def test_stop_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox stop` should stop an existing VM and report the result."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "stop", "vm001", "--timeout", "7"])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with("vm001", state_manager=ANY)
+        vm.stop.assert_called_once_with(timeout=7.0)
+        vm.close.assert_called_once()
+        out = capsys.readouterr().out
+        assert "Stopped computer 'vm001'." in out
+        assert "stopped" in out
+
+    @patch("celesto.facade.Celesto")
+    def test_stop_json(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox stop --json` should emit the shared envelope."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "stop", "vm001", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.stop"
+        assert payload["ok"] is True
+        assert payload["data"]["vm"]["name"] == "vm001"
+        assert payload["data"]["vm"]["status"] == "stopped"
+
+    @patch("celesto.facade.Celesto")
+    def test_stop_missing_vm_prints_error(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Missing VMs should surface a clean error."""
+        mock_vm_cls.from_id.side_effect = Exception("Computer 'missing' not found")
+
+        ret = main(["sandbox", "stop", "missing"])
+
+        assert ret == 1
+        assert "Computer 'missing' not found" in capsys.readouterr().err
+
+
+class TestCliPauseResume:
+    """Tests for `celesto sandbox pause` and `celesto sandbox resume`."""
+
+    @patch("celesto.facade.Celesto")
+    def test_pause_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox pause` should pause an existing VM and report the result."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "pause", "vm001"])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with("vm001", state_manager=ANY)
+        vm.pause.assert_called_once_with()
+        vm.close.assert_called_once()
+        out = capsys.readouterr().out
+        assert "Paused computer 'vm001'." in out
+        assert "paused" in out
+
+    @patch("celesto.facade.Celesto")
+    def test_resume_json(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox resume --json` should emit the shared envelope."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "resume", "vm001", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.resume"
+        assert payload["ok"] is True
+        assert payload["data"]["vm"]["name"] == "vm001"
+        assert payload["data"]["vm"]["status"] == "running"
+
+
+class TestCliVmStart:
+    """Tests for `celesto sandbox start`."""
+
+    @patch("celesto.facade.Celesto")
+    def test_start_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox start` should start a stopped VM and report the result."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "start", "vm001"])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with("vm001", state_manager=ANY)
+        vm.start.assert_called_once_with(boot_timeout=30.0)
+        vm.close.assert_called_once()
+        out = capsys.readouterr().out
+        assert "Started computer 'vm001'." in out
+        assert "running" in out
+
+    @patch("celesto.facade.Celesto")
+    def test_start_json(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox start --json` should emit the shared envelope."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "start", "vm001", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.start"
+        assert payload["ok"] is True
+        assert payload["data"]["vm"]["name"] == "vm001"
+        assert payload["data"]["vm"]["status"] == "running"
+
+    @patch("celesto.facade.Celesto")
+    def test_start_forwards_boot_timeout(
+        self,
+        mock_vm_cls: MagicMock,
+    ) -> None:
+        """`celesto sandbox start --boot-timeout` should forward the value to the facade."""
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "start", "vm001", "--boot-timeout", "75"])
+
+        assert ret == 0
+        vm.start.assert_called_once_with(boot_timeout=75.0)
+        vm.close.assert_called_once()
+
+
+class TestCliSnapshot:
+    """Tests for `celesto sandbox snapshot` subcommands."""
+
+    @patch("celesto.facade.Celesto")
+    def test_snapshot_create_success(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox snapshot create` should create a snapshot from an existing VM."""
+        vm = MagicMock()
+        vm.snapshot.return_value = _make_snapshot_info()
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "snapshot", "create", "vm001", "--snapshot-id", "snap-001"])
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with("vm001", state_manager=ANY)
+        vm.snapshot.assert_called_once_with(
+            snapshot_id="snap-001",
+            snapshot_type="full",
+            resume_source=False,
+            capture_policy=SnapshotCapturePolicy.ALLOW_PAUSE,
+            flush_policy="required",
+        )
+        vm.close.assert_called_once()
+        out = capsys.readouterr().out
+        assert "Created snapshot 'snap-001'" in out
+
+    @patch("celesto.facade.Celesto")
+    def test_snapshot_create_live_only_forwards_policy(
+        self,
+        mock_vm_cls: MagicMock,
+    ) -> None:
+        """The CLI should expose the fail-closed running snapshot contract."""
+        vm = MagicMock()
+        vm.snapshot.return_value = _make_snapshot_info()
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(
+            [
+                "sandbox",
+                "snapshot",
+                "create",
+                "vm001",
+                "--snapshot-type",
+                "disk",
+                "--resume-source",
+                "--live-only",
+                "--flush-policy",
+                "best-effort",
+            ]
+        )
+
+        assert ret == 0
+        vm.snapshot.assert_called_once_with(
+            snapshot_id=None,
+            snapshot_type="disk",
+            resume_source=True,
+            capture_policy=SnapshotCapturePolicy.LIVE_ONLY,
+            flush_policy="best-effort",
+        )
+
+    @patch("celesto.facade.Celesto")
+    def test_snapshot_create_json(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox snapshot create --json` should emit snapshot metadata."""
+        vm = MagicMock()
+        vm.snapshot.return_value = _make_snapshot_info()
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "snapshot", "create", "vm001", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.snapshot.create"
+        assert payload["data"]["snapshot"]["snapshot_id"] == "snap-001"
+        assert payload["data"]["snapshot"]["vm_id"] == "vm001"
+        assert payload["data"]["snapshot"]["backend"] == "firecracker"
+        assert payload["data"]["snapshot"]["artifacts"]["disk_path"].endswith("disk.ext4")
+
+    @patch("celesto.facade.Celesto")
+    @patch("celesto.vm.CelestoManager")
+    def test_snapshot_restore_json(
+        self,
+        mock_sdk_cls: MagicMock,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox snapshot restore --json` should report both snapshot and VM state."""
+        sdk = mock_sdk_cls.return_value
+        sdk.__enter__.return_value = sdk
+        sdk.__exit__.side_effect = lambda *args: sdk.close()
+        sdk.get_snapshot.return_value = _make_snapshot_info(restored=True, restored_vm_id="vm001")
+
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        vm.status = VMState.PAUSED
+        vm.info = _make_vm_info("vm001", VMState.PAUSED, "172.16.0.2", 2200, 999)
+        mock_vm_cls.from_snapshot.return_value = vm
+
+        ret = main(["sandbox", "snapshot", "restore", "snap-001", "--json"])
+
+        assert ret == 0
+        mock_vm_cls.from_snapshot.assert_called_once_with(
+            "snap-001",
+            resume_vm=False,
+            force=False,
+            state_manager=ANY,
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.snapshot.restore"
+        assert payload["data"]["snapshot"]["restored"] is True
+        assert payload["data"]["snapshot"]["backend"] == "firecracker"
+        assert payload["data"]["vm"]["name"] == "vm001"
+        assert payload["data"]["vm"]["status"] == "paused"
+
+    @patch("celesto.vm.CelestoManager")
+    def test_snapshot_delete_success(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox snapshot delete` should delete snapshot metadata and files."""
+        sdk = mock_sdk_cls.return_value
+        sdk.__enter__.return_value = sdk
+        sdk.__exit__.side_effect = lambda *args: sdk.close()
+        sdk.get_snapshot.return_value = _make_snapshot_info()
+
+        ret = main(["sandbox", "snapshot", "delete", "snap-001"])
+
+        assert ret == 0
+        sdk.get_snapshot.assert_called_once_with("snap-001")
+        sdk.delete_snapshot.assert_called_once_with("snap-001")
+        assert "Deleted snapshot 'snap-001'." in capsys.readouterr().out
+
+    @patch("celesto.vm.CelestoManager")
+    def test_snapshot_delete_clears_recovered_artifact(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Snapshot delete should expose the recovery-record cleanup action."""
+        from celesto.exceptions import SnapshotNotFoundError
+
+        sdk = mock_sdk_cls.return_value
+        sdk.__enter__.return_value = sdk
+        sdk.__exit__.side_effect = lambda *args: sdk.close()
+        sdk.get_snapshot.side_effect = SnapshotNotFoundError("snap-recovered")
+
+        ret = main(["sandbox", "snapshot", "delete", "snap-recovered", "--json"])
+
+        assert ret == 0
+        sdk.delete_snapshot.assert_called_once_with("snap-recovered")
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"] == {
+            "snapshot_id": "snap-recovered",
+            "recovery_record_cleared": True,
+        }
+
+    @patch("celesto.vm.CelestoManager")
+    def test_snapshot_list_json(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox snapshot list --json` should emit snapshot rows."""
+        sdk = mock_sdk_cls.return_value
+        sdk.__enter__.return_value = sdk
+        sdk.__exit__.side_effect = lambda *args: sdk.close()
+        sdk.list_snapshots.return_value = [
+            _make_snapshot_info(),
+            _make_snapshot_info("snap-002", restored=True, restored_vm_id="vm001"),
+        ]
+
+        ret = main(["sandbox", "snapshot", "list", "--json"])
+
+        assert ret == 0
+        sdk.list_snapshots.assert_called_once_with(vm_id=None)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.snapshot.list"
+        assert payload["data"]["filters"] == {"vm_id": None}
+        assert payload["data"]["snapshots"][0]["snapshot_id"] == "snap-001"
+        assert payload["data"]["snapshots"][0]["backend"] == "firecracker"
+        assert payload["data"]["snapshots"][1]["restored"] is True
+
+
+class TestCliPort:
+    """Tests for `celesto sandbox port` subcommands."""
+
+    @pytest.mark.parametrize(
+        "process_command,should_kill",
+        [
+            (
+                "/usr/bin/ssh -N -L 127.0.0.1:8080:127.0.0.1:3000 root@127.0.0.1",
+                True,
+            ),
+            ("/usr/bin/ssh root@example.com", False),
+            ("/usr/bin/python worker.py", False),
+        ],
+    )
+    def test_port_close_kills_only_the_recorded_ssh_tunnel(
+        self,
+        process_command: str,
+        should_kill: bool,
+    ) -> None:
+        vm = MagicMock()
+        entry = {
+            "host_port": 8080,
+            "guest_port": 3000,
+            "transport": "ssh_tunnel",
+            "pid": 4321,
+        }
+        with (
+            patch("celesto.cli.main._port_forward_operation_lock", return_value=nullcontext()),
+            patch("celesto.cli.main._load_port_forwards", return_value=[entry]),
+            patch("celesto.cli.main._remove_port_forward") as mock_remove,
+            patch("celesto.cli.main._cli_vm_from_id", return_value=vm) as mock_vm_from_id,
+            patch(
+                "celesto.cli.main.subprocess.run",
+                return_value=SimpleNamespace(stdout=process_command),
+            ),
+            patch("celesto.cli.main.os.kill") as mock_kill,
+        ):
+            ret = main(["sandbox", "port", "close", "vm001", "8080:3000", "--json"])
+
+        assert ret == 0
+        assert mock_kill.called is should_kill
+        mock_vm_from_id.assert_not_called()
+        vm.unexpose_local.assert_not_called()
+        mock_remove.assert_called_once_with("vm001", 8080, 3000)
+
+    def test_port_close_uses_facade_for_non_ssh_forward(self) -> None:
+        vm = MagicMock()
+        entry = {"host_port": 8080, "guest_port": 3000, "transport": "qemu_hostfwd"}
+        with (
+            patch("celesto.cli.main._port_forward_operation_lock", return_value=nullcontext()),
+            patch("celesto.cli.main._load_port_forwards", return_value=[entry]),
+            patch("celesto.cli.main._remove_port_forward") as mock_remove,
+            patch("celesto.cli.main._cli_vm_from_id", return_value=vm),
+        ):
+            ret = main(["sandbox", "port", "close", "vm001", "8080:3000", "--json"])
+
+        assert ret == 0
+        vm.unexpose_local.assert_called_once_with(8080, 3000)
+        mock_remove.assert_called_once_with("vm001", 8080, 3000)
+
+    def test_port_list_reports_corrupt_state(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox port list` must report corrupt forwarding state as
+        a CLI error carrying the reset command (regression: the raw
+        RuntimeError escaped, so `--json` consumers got no envelope)."""
+
+        def corrupt(vm_id: str) -> NoReturn:
+            raise RuntimeError(
+                f"Port forward state for '{vm_id}' is corrupt. "
+                f"Run rm -- '/tmp/{vm_id}.json' to reset it."
+            )
+
+        monkeypatch.setattr(celesto.cli.main, "_load_port_forwards", corrupt)
+
+        ret = main(["sandbox", "port", "list", "sbx-x", "--json"])
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert "corrupt" in payload["error"]["message"]
+
+        assert main(["sandbox", "port", "list", "sbx-x"]) == 1
+        assert "corrupt" in capsys.readouterr().err
+
+
+class TestCliShell:
+    """Tests for `celesto sandbox shell`."""
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_shell_running_vm_uses_control_channel(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+    ) -> None:
+        vm = MagicMock()
+        vm.status = VMState.RUNNING
+        vm.attach_shell.return_value = 7
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "shell", "vm001", "--boot-timeout", "15"])
+
+        assert ret == 7
+        mock_vm_cls.from_id.assert_called_once_with("vm001", state_manager=ANY)
+        vm.start.assert_not_called()
+        vm.wait_for_shell.assert_called_once_with(timeout=15.0)
+        vm.wait_for_ssh.assert_not_called()
+        vm.attach_shell.assert_called_once_with(timeout=15.0)
+        mock_run.assert_not_called()
+        vm.close.assert_called_once()
+
+    @pytest.mark.parametrize("status", [VMState.CREATED, VMState.STOPPED])
+    @patch("celesto.facade.Celesto")
+    def test_shell_auto_starts_created_or_stopped_vm(
+        self,
+        mock_vm_cls: MagicMock,
+        status: VMState,
+    ) -> None:
+        vm = MagicMock()
+        vm.status = status
+        vm.attach_shell.return_value = 0
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "shell", "vm001"])
+
+        assert ret == 0
+        vm.start.assert_called_once_with(boot_timeout=30.0)
+        vm.wait_for_shell.assert_called_once_with(timeout=30.0)
+        vm.wait_for_ssh.assert_not_called()
+        vm.attach_shell.assert_called_once_with(timeout=30.0)
+        vm.close.assert_called_once()
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_shell_rejects_unsupported_vm_without_ssh_fallback(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from celesto.exceptions import CelestoError
+
+        vm = MagicMock()
+        vm.status = VMState.STOPPED
+        vm.ensure_shell_supported.side_effect = CelestoError(
+            "Computer 'vm001' cannot use 'celesto computer shell'; "
+            "run 'celesto computer ssh vm001' to open an SSH shell."
+        )
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "shell", "vm001"])
+
+        assert ret == 1
+        vm.start.assert_not_called()
+        vm.resume.assert_not_called()
+        vm.wait_for_shell.assert_not_called()
+        vm.wait_for_ssh.assert_not_called()
+        vm.attach_shell.assert_not_called()
+        mock_run.assert_not_called()
+        vm.close.assert_called_once()
+        err = capsys.readouterr().err
+        assert "computer ssh vm001" in err
+        assert "vm001" in err
+
+    @pytest.mark.parametrize("status", [VMState.RUNNING, VMState.STOPPED])
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_shell_old_image_fails_with_recreate_commands(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+        status: VMState,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from celesto.exceptions import CelestoError
+
+        vm = MagicMock()
+        vm.status = status
+        vm.attach_shell.side_effect = CelestoError(
+            "Computer vm001 was created from an older image and cannot use fast shell access; "
+            "run `celesto computer delete vm001`, then run "
+            "`celesto computer create --name vm001` after updating Celesto."
+        )
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "shell", "vm001"])
+
+        assert ret == 1
+        if status == VMState.STOPPED:
+            vm.start.assert_called_once_with(boot_timeout=30.0)
+        else:
+            vm.start.assert_not_called()
+        vm.wait_for_shell.assert_called_once_with(timeout=30.0)
+        vm.wait_for_ssh.assert_not_called()
+        vm.attach_shell.assert_called_once_with(timeout=30.0)
+        mock_run.assert_not_called()
+        vm.close.assert_called_once()
+        err = " ".join(capsys.readouterr().err.replace("│", "").split())
+        assert "celesto computer delete vm001" in err
+        assert "celesto computer create --name vm001" in err
+
+    @patch("celesto.facade.Celesto")
+    def test_shell_resumes_paused_vm(self, mock_vm_cls: MagicMock) -> None:
+        vm = MagicMock()
+        vm.status = VMState.PAUSED
+        vm.attach_shell.return_value = 0
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "shell", "vm001"])
+
+        assert ret == 0
+        vm.resume.assert_called_once_with()
+        vm.start.assert_not_called()
+        vm.wait_for_shell.assert_called_once_with(timeout=30.0)
+        vm.wait_for_ssh.assert_not_called()
+        vm.attach_shell.assert_called_once_with(timeout=30.0)
+        vm.close.assert_called_once()
+
+    @patch("celesto.facade.Celesto")
+    def test_shell_error_state_fails_fast(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        vm.status = VMState.ERROR
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "shell", "vm001"])
+
+        assert ret == 1
+        vm.start.assert_not_called()
+        vm.wait_for_ssh.assert_not_called()
+        vm.attach_shell.assert_not_called()
+        vm.close.assert_called_once()
+        err = " ".join(capsys.readouterr().err.replace("│", "").split())
+        assert "error state" in err
+        assert "celesto computer logs vm001" in err
+        assert "celesto computer delete vm001" in err
+        assert "celesto computer create --name vm001" in err
+
+
+class TestCliSSH:
+    """Tests for `celesto sandbox ssh`."""
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_ssh_running_vm_launches_subprocess(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+    ) -> None:
+        """`celesto sandbox ssh` should attach to a running VM without restarting it."""
+        vm = MagicMock()
+        vm.status = VMState.RUNNING
+        vm._ssh_attach_command.return_value = [
+            "ssh",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-p",
+            "2200",
+            "-i",
+            "/custom/key",
+            "custom-user@127.0.0.1",
+        ]
+        mock_vm_cls.from_id.return_value = vm
+        mock_run.return_value = MagicMock(returncode=0)
+
+        ret = main(
+            [
+                "sandbox",
+                "ssh",
+                "vm001",
+                "--ssh-user",
+                "custom-user",
+                "--ssh-key",
+                "/custom/key",
+                "--boot-timeout",
+                "15",
+            ]
+        )
+
+        assert ret == 0
+        mock_vm_cls.from_id.assert_called_once_with(
+            "vm001",
+            ssh_user="custom-user",
+            ssh_key_path="/custom/key",
+            state_manager=ANY,
+        )
+        vm.start.assert_not_called()
+        vm.wait_for_ssh.assert_called_once_with(timeout=15.0)
+        vm._ssh_attach_command.assert_called_once_with()
+        mock_run.assert_called_once_with(vm._ssh_attach_command.return_value, check=False)
+        vm.close.assert_called_once()
+
+    @pytest.mark.parametrize("status", [VMState.CREATED, VMState.STOPPED])
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_ssh_auto_starts_created_or_stopped_vm(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+        status: VMState,
+    ) -> None:
+        """`celesto sandbox ssh` should auto-start attachable non-running VMs."""
+        vm = MagicMock()
+        vm.status = status
+        vm._ssh_attach_command.return_value = ["sandbox", "ssh", "root@127.0.0.1"]
+        mock_vm_cls.from_id.return_value = vm
+        mock_run.return_value = MagicMock(returncode=0)
+
+        ret = main(["sandbox", "ssh", "vm001"])
+
+        assert ret == 0
+        vm.start.assert_called_once_with(boot_timeout=30.0)
+        vm.wait_for_ssh.assert_called_once_with(timeout=30.0)
+        mock_run.assert_called_once_with(["sandbox", "ssh", "root@127.0.0.1"], check=False)
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_ssh_resumes_paused_vm(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+    ) -> None:
+        """`celesto sandbox ssh` should resume paused VMs before attaching."""
+        vm = MagicMock()
+        vm.status = VMState.PAUSED
+        vm._ssh_attach_command.return_value = ["sandbox", "ssh", "root@127.0.0.1"]
+        mock_vm_cls.from_id.return_value = vm
+        mock_run.return_value = MagicMock(returncode=0)
+
+        ret = main(["sandbox", "ssh", "vm001"])
+
+        assert ret == 0
+        vm.resume.assert_called_once_with()
+        vm.start.assert_not_called()
+        vm.wait_for_ssh.assert_called_once_with(timeout=30.0)
+        mock_run.assert_called_once_with(["sandbox", "ssh", "root@127.0.0.1"], check=False)
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_ssh_error_state_fails_fast(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """VMs in ERROR should not be auto-started or attached."""
+        vm = MagicMock()
+        vm.status = VMState.ERROR
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "ssh", "vm001"])
+
+        assert ret == 1
+        vm.start.assert_not_called()
+        vm.wait_for_ssh.assert_not_called()
+        mock_run.assert_not_called()
+        vm.close.assert_called_once()
+        assert "error state" in capsys.readouterr().err
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_ssh_missing_vm_prints_error(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Missing VMs should surface a clean error."""
+        mock_vm_cls.from_id.side_effect = Exception("Computer 'missing' not found")
+
+        ret = main(["sandbox", "ssh", "missing"])
+
+        assert ret == 1
+        mock_run.assert_not_called()
+        assert "Computer 'missing' not found" in capsys.readouterr().err
+
+    @patch("celesto.cli.main.subprocess.run", side_effect=FileNotFoundError)
+    @patch("celesto.facade.Celesto")
+    def test_ssh_missing_local_ssh_binary(
+        self,
+        mock_vm_cls: MagicMock,
+        _: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Missing host ssh binary should produce an actionable error."""
+        vm = MagicMock()
+        vm.status = VMState.RUNNING
+        vm._ssh_attach_command.return_value = ["sandbox", "ssh", "root@127.0.0.1"]
+        mock_vm_cls.from_id.return_value = vm
+
+        ret = main(["sandbox", "ssh", "vm001"])
+
+        assert ret == 1
+        assert "openssh-client" in capsys.readouterr().err
+        vm.close.assert_called_once()
+
+    @patch("celesto.cli.main.subprocess.run")
+    @patch("celesto.facade.Celesto")
+    def test_ssh_propagates_child_exit_code(
+        self,
+        mock_vm_cls: MagicMock,
+        mock_run: MagicMock,
+    ) -> None:
+        """Nonzero ssh child exit codes should be returned unchanged."""
+        vm = MagicMock()
+        vm.status = VMState.RUNNING
+        vm._ssh_attach_command.return_value = ["sandbox", "ssh", "root@127.0.0.1"]
+        mock_vm_cls.from_id.return_value = vm
+        mock_run.return_value = MagicMock(returncode=255)
+
+        ret = main(["sandbox", "ssh", "vm001"])
+
+        assert ret == 255
+
+
+class TestCliDoctor:
+    """Tests for `celesto doctor`."""
+
+    @patch("celesto.cli.commands.app.run_doctor")
+    def test_doctor_with_flags(self, mock_run_doctor: MagicMock) -> None:
+        """Doctor flags should be forwarded to run_doctor."""
+        mock_run_doctor.return_value = 1
+
+        ret = main(["doctor", "--backend", "firecracker", "--json", "--strict"])
+
+        assert ret == 1
+        mock_run_doctor.assert_called_once_with(
+            backend="firecracker",
+            json_output=True,
+            strict=True,
+        )
+
+
+class TestCliSetup:
+    """Tests for `celesto setup` CLI wiring."""
+
+    @patch("celesto.cli.commands.options.platform.system", return_value="Darwin")
+    def test_setup_rejects_linux_only_flags_on_macos(
+        self,
+        mock_platform_system: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Linux-only setup flags should fail at Click parse time on macOS."""
+        ret = main(["setup", "--runtime-user", "foo"])
+
+        assert ret == 2
+        assert mock_platform_system.called
+        err = capsys.readouterr().err
+        assert "only supported on Linux" in err
+        assert "celesto setup" in err
+
+    @patch("celesto.cli.main._run_setup")
+    @patch("celesto.cli.main.platform.system", return_value="Darwin")
+    def test_setup_skip_deps_accepted_on_macos(
+        self,
+        mock_platform_system: MagicMock,
+        mock_run_setup: MagicMock,
+    ) -> None:
+        """``--skip-deps`` is cross-platform and should be accepted on macOS."""
+        mock_run_setup.return_value = 0
+
+        ret = main(["setup", "--skip-deps"])
+
+        assert ret == 0
+        mock_run_setup.assert_called_once()
+
+    @patch("celesto.cli.commands.options.platform.system", return_value="Windows")
+    def test_setup_rejects_linux_only_flags_on_unsupported_os(
+        self,
+        mock_platform_system: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Linux-only flags should be rejected on any non-Linux platform."""
+        ret = main(["setup", "--no-configure-runtime"])
+
+        assert ret == 2
+        assert "only supported on Linux" in capsys.readouterr().err
+
+    @patch("celesto.cli.commands.options.platform.system", return_value="Darwin")
+    def test_setup_help_hides_linux_only_flags_on_macos(
+        self,
+        mock_platform_system: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Linux-only flags should not appear in ``--help`` on macOS."""
+        ret = main(["setup", "--help"])
+        assert ret == 0
+
+        help_text = capsys.readouterr().out
+
+        # Linux-only flags should be hidden
+        assert "--runtime-user" not in help_text
+        assert "--remove-runtime-config" not in help_text
+        assert "--no-configure-runtime" not in help_text
+        assert "--firecracker-dir" not in help_text
+        # Cross-platform flags should still appear
+        assert "--skip-deps" in help_text
+
+    @patch("celesto.cli.commands.options.platform.system", return_value="Linux")
+    def test_setup_remove_runtime_config_conflicts_with_other_modes(
+        self,
+        mock_platform_system: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Removal mode should reject provisioning flags via Click usage errors."""
+        ret = main(["setup", "--remove-runtime-config", "--with-docker"])
+
+        assert ret == 2
+        assert mock_platform_system.called
+        assert "not allowed with --with-docker" in capsys.readouterr().err
+
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_for_bake_forwards_options(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``--for-bake`` should populate the bake-mode SetupOptions fields."""
+        mock_run_setup.return_value = 0
+
+        ret = main(["setup", "--for-bake", "--runtime-user", "ubuntu"])
+
+        assert ret == 0
+        mock_run_setup.assert_called_once()
+        options = mock_run_setup.call_args.args[0]
+        assert options.for_bake is True
+        assert options.runtime_user == "ubuntu"
+        # User-facing notice about doctor follow-up.
+        assert "celesto doctor" in capsys.readouterr().out
+
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_firecracker_version_forwarded(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+    ) -> None:
+        """``--firecracker-version`` should populate SetupOptions.firecracker_version."""
+        mock_run_setup.return_value = 0
+
+        ret = main(["setup", "--firecracker-version", "v1.15.0"])
+
+        assert ret == 0
+        options = mock_run_setup.call_args.args[0]
+        assert options.firecracker_version == "v1.15.0"
+
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_firecracker_dir_forwarded(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """``--firecracker-dir`` should populate SetupOptions."""
+        mock_run_setup.return_value = 0
+        selected = tmp_path / "firecracker"
+
+        ret = main(["setup", "--firecracker-dir", str(selected)])
+
+        assert ret == 0
+        options = mock_run_setup.call_args.args[0]
+        assert options.firecracker_dir == selected
+
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_custom_firecracker_dir_warns_when_not_discoverable(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A one-shot custom folder should name the persistent environment setting."""
+        mock_run_setup.return_value = 0
+        selected = tmp_path / "not-on-path"
+        monkeypatch.delenv("CELESTO_FIRECRACKER_DIR", raising=False)
+        monkeypatch.setenv("PATH", "/usr/bin")
+
+        ret = main(["setup", "--firecracker-dir", str(selected)])
+
+        assert ret == 0
+        output = "".join(capsys.readouterr().out.split())
+        assert f"runexportCELESTO_FIRECRACKER_DIR={selected}" in output
+
+    @patch("celesto.cli.commands.options.platform.system", return_value="Linux")
+    def test_setup_remove_runtime_config_rejects_firecracker_dir(
+        self,
+        mock_platform_system: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Runtime-policy removal should reject installation options."""
+        ret = main(
+            [
+                "setup",
+                "--remove-runtime-config",
+                "--firecracker-dir",
+                str(tmp_path),
+            ]
+        )
+
+        assert ret == 2
+        assert "not allowed with --firecracker-dir" in capsys.readouterr().err
+
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_assets_dir_prints_path_without_running_bash(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``--assets-dir`` should print the asset root and exit 0 without invoking bash."""
+        ret = main(["setup", "--assets-dir"])
+
+        assert ret == 0
+        mock_run_setup.assert_not_called()
+        out = capsys.readouterr().out.strip()
+        assert out, "expected --assets-dir to print a path"
+        # The printed path should contain the script we depend on.
+        assert (Path(out) / "system-setup.sh").is_file() or (
+            Path(out) / "system-setup-macos.sh"
+        ).is_file()
+
+    @patch("celesto.cli.commands.app.maybe_print_update_notice")
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_assets_dir_suppresses_update_notice(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+        mock_notice: MagicMock,
+    ) -> None:
+        """``--assets-dir`` output is consumed by scripts; nag must be suppressed."""
+        ret = main(["setup", "--assets-dir"])
+
+        assert ret == 0
+        mock_notice.assert_called_once()
+        assert mock_notice.call_args.kwargs.get("json_output") is True
+
+    @patch("celesto.cli.commands.app.maybe_print_update_notice")
+    @patch("celesto.cli.main.platform.system", return_value="Linux")
+    @patch("celesto.host.setup.run_setup")
+    def test_setup_without_assets_dir_does_not_suppress_update_notice(
+        self,
+        mock_run_setup: MagicMock,
+        mock_platform_system: MagicMock,
+        mock_notice: MagicMock,
+    ) -> None:
+        """Plain ``setup`` (no --assets-dir, no --json) leaves the nag enabled."""
+        mock_run_setup.return_value = 0
+
+        ret = main(["setup"])
+
+        assert ret == 0
+        mock_notice.assert_called_once()
+        assert mock_notice.call_args.kwargs.get("json_output") is False
+
+
+class TestCurrentVersionIsPrerelease:
+    """Tests for _current_version_is_prerelease helper."""
+
+    @patch("celesto.cli.main.importlib.metadata.version", return_value="0.0.5.a1")
+    def test_alpha_version_is_prerelease(self, _: MagicMock) -> None:
+        """Alpha versions (e.g. 0.0.5.a1) should be detected as pre-release."""
+        assert _current_version_is_prerelease() is True
+
+
+class TestCliBrowser:
+    """Tests for `celesto browser` commands."""
+
+    @patch("celesto.browser._BrowserSandbox")
+    def test_browser_start_json(
+        self, mock_browser_cls: MagicMock, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """`celesto browser start --json` should emit machine-readable sandbox details."""
+        session = MagicMock()
+        session.session_id = "browser-abc123"
+        session.vm_id = "browser-abc123"
+        session.status = BrowserSessionState.READY
+        session.cdp_url = "http://127.0.0.1:39222"
+        session.viewer_url = "http://127.0.0.1:36080/vnc.html"
+        session.display_url = "vnc://127.0.0.1:35900"
+        session.info.profile_id = None
+        session.artifacts_dir = Path("/tmp/browser-abc123")
+        mock_browser_cls.return_value = session
+
+        ret = main(["browser", "start", "--json"])
+
+        assert ret == 0
+        mock_browser_cls.assert_called_once()
+        session.start.assert_called_once_with(boot_timeout=30.0)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "browser.start"
+        assert payload["ok"] is True
+        assert payload["data"]["session_id"] == "browser-abc123"
+        assert payload["data"]["cdp_url"] == "http://127.0.0.1:39222"
+        assert payload["data"]["viewer_url"] == "http://127.0.0.1:36080/vnc.html"
+        assert payload["data"]["display_url"] == "vnc://127.0.0.1:35900"
+
+    @patch("celesto.browser._BrowserSandbox")
+    def test_browser_start_live_shortcut(self, mock_browser_cls: MagicMock) -> None:
+        """`celesto browser start --live` should map to live mode."""
+        session = MagicMock()
+        session.session_id = "browser-abc123"
+        session.vm_id = "browser-abc123"
+        session.status = BrowserSessionState.READY
+        session.cdp_url = "http://127.0.0.1:39222"
+        session.viewer_url = "http://127.0.0.1:36080/vnc.html"
+        session.display_url = "vnc://127.0.0.1:35900"
+        session.info.profile_id = None
+        session.artifacts_dir = Path("/tmp/browser-abc123")
+        mock_browser_cls.return_value = session
+
+        ret = main(["browser", "start", "--live", "--json"])
+
+        assert ret == 0
+        mock_browser_cls.assert_called_once()
+        config = mock_browser_cls.call_args.args[0]
+        assert config.mode == "live"
+        session.start.assert_called_once_with(boot_timeout=30.0)
+
+    @patch("celesto.browser._BrowserSandbox")
+    def test_browser_open_requires_viewer_url(
+        self,
+        mock_browser_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto browser open` should fail cleanly for headless sessions."""
+        session = MagicMock()
+        session.viewer_url = None
+        mock_browser_cls.from_id.return_value = session
+
+        ret = main(["browser", "open", "browser-abc123"])
+
+        assert ret == 1
+        assert "has no live view" in capsys.readouterr().err
+
+    @patch("celesto.browser._BrowserSandbox")
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_browser_stop_all(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        mock_browser_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto browser stop --all` should stop every persisted sandbox."""
+        state_manager = MagicMock()
+        state_manager.list_browser_sessions.return_value = [
+            MagicMock(session_id="browser-001"),
+            MagicMock(session_id="browser-002"),
+        ]
+        mock_state_manager_cls.return_value = state_manager
+
+        first_session = MagicMock()
+        second_session = MagicMock()
+        mock_browser_cls.from_id.side_effect = [first_session, second_session]
+
+        ret = main(["browser", "stop", "--all"])
+
+        assert ret == 0
+        state_manager.list_browser_sessions.assert_called_once_with()
+        assert mock_browser_cls.from_id.call_args_list[0].args == ("browser-001",)
+        assert mock_browser_cls.from_id.call_args_list[1].args == ("browser-002",)
+        assert mock_browser_cls.from_id.call_args_list[0].kwargs["state_manager"] is state_manager
+        assert mock_browser_cls.from_id.call_args_list[1].kwargs["state_manager"] is state_manager
+        first_session.stop.assert_called_once_with()
+        second_session.stop.assert_called_once_with()
+        first_session.close.assert_called_once_with()
+        second_session.close.assert_called_once_with()
+        assert "Stopped 2 browser session(s)." in capsys.readouterr().out
+
+    @patch("celesto.browser._BrowserSandbox")
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_browser_stop_all_failure_names_recovery_command(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        mock_browser_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto browser stop --all` should show a concrete recovery command."""
+        state_manager = MagicMock()
+        state_manager.list_browser_sessions.return_value = [
+            MagicMock(session_id="browser-001"),
+        ]
+        mock_state_manager_cls.return_value = state_manager
+
+        session = MagicMock()
+        session.stop.side_effect = RuntimeError("internal failure")
+        mock_browser_cls.from_id.return_value = session
+
+        ret = main(["browser", "stop", "--all"])
+
+        assert ret == 1
+        assert mock_browser_cls.from_id.call_args.kwargs["state_manager"] is state_manager
+        error = capsys.readouterr().err
+        assert "celesto browser" in error
+        assert "stop browser-001" in error
+        assert "internal failure" not in error
+
+    @patch("celesto.browser._BrowserSandbox")
+    def test_browser_stop_failure_names_recovery_command(
+        self,
+        mock_browser_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto browser stop <id>` should show a concrete recovery command."""
+        session = MagicMock()
+        session.stop.side_effect = RuntimeError("internal failure")
+        mock_browser_cls.from_id.return_value = session
+
+        ret = main(["browser", "stop", "browser-001"])
+
+        assert ret == 1
+        error = capsys.readouterr().err
+        compact_error = " ".join(error.replace("│", " ").split())
+        assert "celesto browser stop browser-001" in compact_error
+        assert "internal failure" not in error
+
+    @patch("celesto.browser._BrowserSandbox")
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_browser_stop_computer_names_computer_delete_recovery(
+        self,
+        mock_state_manager_cls: MagicMock,
+        mock_browser_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Stopping a computer through browser commands should name the right command."""
+        session = MagicMock()
+        session._session_config.mode = "computer"
+        mock_browser_cls.from_id.return_value = session
+
+        ret = main(["browser", "stop", "computer-demo"])
+
+        assert ret == 1
+        mock_browser_cls.from_id.assert_called_once_with(
+            "computer-demo", state_manager=mock_state_manager_cls.return_value
+        )
+        error = capsys.readouterr().err
+        compact_error = " ".join(error.replace("│", " ").split())
+        assert "celesto computer delete computer-demo" in compact_error
+        session.stop.assert_not_called()
+
+    @pytest.mark.parametrize("action", ["stop", "open", "logs"])
+    @patch("celesto.browser._BrowserSandbox")
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_browser_command_missing_session_names_browser_list(
+        self,
+        _mock_state_manager_cls: MagicMock,
+        mock_browser_cls: MagicMock,
+        action: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A missing browser session should say so instead of suggesting a retry."""
+        mock_browser_cls.from_id.side_effect = BrowserSessionNotFoundError("ghost")
+
+        ret = main(["browser", action, "ghost"])
+
+        assert ret == 1
+        compact_error = " ".join(capsys.readouterr().err.replace("│", " ").split())
+        assert "Browser session 'ghost' was not found" in compact_error
+        assert "celesto browser list" in compact_error
+        assert "try again" not in compact_error
+
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_browser_stop_all_empty(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto browser stop --all` should be a no-op when nothing is persisted."""
+        state_manager = MagicMock()
+        state_manager.list_browser_sessions.return_value = []
+        mock_state_manager_cls.return_value = state_manager
+
+        ret = main(["browser", "stop", "--all"])
+
+        assert ret == 0
+        state_manager.list_browser_sessions.assert_called_once_with()
+        assert "No browser sessions found." in capsys.readouterr().out
+
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_browser_list_json(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto browser list --json` should serialize stored browser sandboxes."""
+        state_manager = MagicMock()
+        session = MagicMock()
+        session.session_id = "browser-abc123"
+        session.vm_id = "browser-abc123"
+        session.status = BrowserSessionState.READY
+        session.cdp_url = "http://127.0.0.1:39222"
+        session.live_url = "http://127.0.0.1:36080/vnc.html"
+        session.vnc_url = "vnc://127.0.0.1:35900"
+        session.profile_id = None
+        state_manager.list_browser_sessions.return_value = [session]
+        mock_state_manager_cls.return_value = state_manager
+
+        ret = main(["browser", "list", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "browser.list"
+        assert payload["ok"] is True
+        assert payload["data"]["filters"] == {"status": None}
+        assert payload["data"]["sessions"][0]["session_id"] == "browser-abc123"
+        assert payload["data"]["sessions"][0]["status"] == "ready"
+        assert payload["data"]["sessions"][0]["viewer_url"] == "http://127.0.0.1:36080/vnc.html"
+        assert payload["data"]["sessions"][0]["display_url"] == "vnc://127.0.0.1:35900"
+
+    @patch("celesto.cli.main.importlib.metadata.version", return_value="0.0.5")
+    def test_stable_version_is_not_prerelease(self, _: MagicMock) -> None:
+        """Stable versions (e.g. 0.0.5) should NOT be detected as pre-release."""
+        assert _current_version_is_prerelease() is False
+
+    def test_package_not_found_returns_false(self) -> None:
+        """PackageNotFoundError should be handled gracefully by returning False."""
+        import importlib.metadata
+
+        with patch(
+            "celesto.cli.main.importlib.metadata.version",
+            side_effect=importlib.metadata.PackageNotFoundError("celesto"),
+        ):
+            assert _current_version_is_prerelease() is False
+
+
+class TestCliComputer:
+    """Tests for complete desktop computer commands."""
+
+    @patch("celesto.computer._ComputerSandbox")
+    def test_computer_start_json(
+        self,
+        mock_computer_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        computer = MagicMock()
+        computer.computer_id = "computer-demo"
+        computer.sandbox_id = "computer-demo"
+        computer.template = "linux-desktop"
+        from celesto.computer import ComputerDisplay
+
+        # The display adapter needs only these properties from its sandbox owner.
+        computer.display = ComputerDisplay(
+            cast(
+                "_ComputerSandbox",
+                SimpleNamespace(
+                    viewer_url="http://127.0.0.1:6080/" + "a" * 64 + "/vnc.html",
+                    display_url=None,
+                    computer_id="computer-demo",
+                ),
+            )
+        )
+        computer.browser.status = "ready"
+        computer.browser.cdp_url = "http://127.0.0.1:9222"
+        mock_computer_cls.return_value = computer
+
+        ret = main(["computer", "create", "--desktop", "--name", "computer-demo", "--json"])
+
+        assert ret == 0
+        config = mock_computer_cls.call_args.args[0]
+        assert config.mode == "computer"
+        assert config.disk_size_mib == 8192
+        computer.start.assert_called_once_with(boot_timeout=30.0)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "computer.create"
+        assert payload["data"]["display"]["viewer_url"].startswith("http://127.0.0.1")
+        assert payload["data"]["display"]["vnc_url"] is None
+        assert payload["data"]["browser"]["cdp_url"] == "http://127.0.0.1:9222"
+
+    @pytest.mark.parametrize(
+        ("option", "value", "example"),
+        [
+            ("--width", "639", "--width 1440"),
+            ("--height", "4321", "--height 900"),
+            ("--memory", "511", "--memory 2048"),
+            ("--disk-size", "16385", "--disk-size 8192"),
+        ],
+    )
+    def test_computer_start_rejects_invalid_sizes(
+        self,
+        option: str,
+        value: str,
+        example: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        ret = main(["computer", "create", "--desktop", option, value])
+
+        assert ret == 2
+        assert f"celesto computer create --desktop {example}" in capsys.readouterr().err
+
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_computer_list_json_uses_computer_identifiers(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        state_manager = MagicMock()
+        session = MagicMock(
+            session_id="computer-demo",
+            vm_id="vm-computer-demo",
+            status=BrowserSessionState.READY,
+            cdp_url="http://127.0.0.1:9222",
+            live_url="http://127.0.0.1:6080/vnc.html",
+            vnc_url="vnc://127.0.0.1:5900",
+        )
+        state_manager.list_browser_sessions.return_value = [session]
+        state_manager.get_browser_session_config.return_value.mode = "computer"
+        mock_state_manager_cls.return_value = state_manager
+
+        ret = main(["computer", "list", "--desktop", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        row = payload["data"]["computers"][0]
+        assert row["computer_id"] == "computer-demo"
+        assert row["sandbox_id"] == "vm-computer-demo"
+        assert "session_id" not in row
+        assert "vm_id" not in row
+
+    @pytest.mark.parametrize(
+        ("guest_os", "recovery"),
+        [
+            (GuestOS.MACOS, "celesto computer desktop test-vm"),
+            (GuestOS.ALPINE, "celesto computer shell test-vm"),
+        ],
+    )
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_computer_open_names_right_command_for_other_computers(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        guest_os: GuestOS,
+        recovery: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`open` finds only Linux desktops, so other computers need another command."""
+        state_manager = MagicMock()
+        state_manager.get_browser_session_config.side_effect = BrowserSessionNotFoundError(
+            "test-vm"
+        )
+        vm_info = _make_vm_info(vm_id="test-vm")
+        vm_info.config.guest_os = guest_os
+        state_manager.get_vm.return_value = vm_info
+        mock_state_manager_cls.return_value = state_manager
+
+        ret = main(["computer", "open", "test-vm"])
+
+        assert ret == 1
+        compact_error = " ".join(capsys.readouterr().err.replace("│", " ").split())
+        assert recovery in compact_error
+
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_computer_open_missing_computer_names_desktop_list(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        state_manager = MagicMock()
+        state_manager.get_browser_session_config.side_effect = BrowserSessionNotFoundError("ghost")
+        state_manager.get_vm.side_effect = VMNotFoundError("ghost")
+        mock_state_manager_cls.return_value = state_manager
+
+        ret = main(["computer", "open", "ghost"])
+
+        assert ret == 1
+        compact_error = " ".join(capsys.readouterr().err.replace("│", " ").split())
+        assert "Linux desktop computer 'ghost' was not found" in compact_error
+        assert "celesto computer list --desktop" in compact_error
+
+    @patch("celesto.cli.main._cli_vm_from_id", side_effect=VMNotFoundError("assistant"))
+    @patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp"))
+    @patch("celesto.cli.state.create_cli_state_manager")
+    def test_computer_desktop_names_open_command_for_linux_desktop(
+        self,
+        mock_state_manager_cls: MagicMock,
+        _mock_resolve_data_dir: MagicMock,
+        _mock_vm_from_id: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`desktop` finds only macOS computers, so a Linux desktop needs `computer open`."""
+        state_manager = MagicMock()
+        state_manager.get_browser_session_config.return_value.mode = "computer"
+        mock_state_manager_cls.return_value = state_manager
+
+        ret = main(["computer", "desktop", "assistant"])
+
+        assert ret == 1
+        compact_error = " ".join(capsys.readouterr().err.replace("│", " ").split())
+        assert "celesto computer open assistant" in compact_error
+
+    def test_computer_templates(self, capsys: pytest.CaptureFixture[str]) -> None:
+        ret = main(["computer", "templates", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["templates"][0]["name"] == "linux-desktop"
+
+
+class TestCliUi:
+    """Tests for `celesto ui`."""
+
+    @pytest.mark.parametrize("configured_token", [None, ""])
+    @patch("celesto.cli.main.importlib.import_module")
+    def test_ui_defaults(
+        self,
+        mock_import: MagicMock,
+        configured_token: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Absent or empty tokens generate a private token for local UI startup."""
+        if configured_token is None:
+            monkeypatch.delenv("CELESTO_DASHBOARD_TOKEN", raising=False)
+        else:
+            monkeypatch.setenv("CELESTO_DASHBOARD_TOKEN", configured_token)
+        mock_uvicorn = MagicMock()
+        mock_import.return_value = mock_uvicorn
+
+        def verify_private_logging_url(*_args: object, **_kwargs: object) -> None:
+            assert len(os.environ["CELESTO_DASHBOARD_TOKEN"]) >= 32
+            assert "#" not in os.environ["CELESTO_DASHBOARD_URL"]
+            assert os.environ["CELESTO_DASHBOARD_TOKEN"] not in os.environ["CELESTO_DASHBOARD_URL"]
+
+        mock_uvicorn.run.side_effect = verify_private_logging_url
+
+        ret = main(["ui"])
+
+        assert ret == 0
+        assert os.environ.get("CELESTO_DASHBOARD_TOKEN") == configured_token
+        mock_import.assert_called_once_with("uvicorn")
+        mock_uvicorn.run.assert_called_once_with(
+            "celesto.dashboard.server:app",
+            host="127.0.0.1",
+            port=8080,
+        )
+
+    @pytest.mark.parametrize("token", ["has+plus", "has&field", "base64/value=", "has space"])
+    def test_ui_rejects_token_that_cannot_authenticate_browser(
+        self, token: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        server = MagicMock()
+        monkeypatch.setattr(main.__globals__["importlib"], "import_module", lambda _: server)
+        monkeypatch.setenv("CELESTO_DASHBOARD_TOKEN", token)
+        assert main(["ui"]) == 2
+        server.run.assert_not_called()
+        assert "CELESTO_DASHBOARD_TOKEN" in capsys.readouterr().err
+
+    @patch.dict(os.environ, {"CELESTO_DASHBOARD_TOKEN": "synthetic-test-dashboard-token"})
+    @patch("celesto.cli.main.importlib.import_module")
+    def test_ui_custom_port(self, mock_import: MagicMock) -> None:
+        """Custom host/port should be forwarded to uvicorn."""
+        mock_uvicorn = MagicMock()
+        mock_import.return_value = mock_uvicorn
+
+        ret = main(["ui", "--host", "0.0.0.0", "--port", "9090"])
+
+        assert ret == 0
+        mock_uvicorn.run.assert_called_once_with(
+            "celesto.dashboard.server:app",
+            host="0.0.0.0",
+            port=9090,
+        )
+
+    @patch("celesto.cli.main.importlib.import_module")
+    def test_ui_allow_beta_sets_env(self, mock_import: MagicMock) -> None:
+        """--allow-beta should set env flag while uvicorn starts."""
+        mock_uvicorn = MagicMock()
+
+        def _run(*args: object, **kwargs: object) -> None:
+            assert os.environ.get(DASHBOARD_ALLOW_BETA_ENV) == "1"
+
+        mock_uvicorn.run.side_effect = _run
+        mock_import.return_value = mock_uvicorn
+
+        os.environ.pop(DASHBOARD_ALLOW_BETA_ENV, None)
+        ret = main(["ui", "--allow-beta"])
+
+        assert ret == 0
+        assert DASHBOARD_ALLOW_BETA_ENV not in os.environ
+
+    @patch("celesto.cli.main.importlib.import_module", side_effect=ImportError)
+    def test_ui_missing_dependency(
+        self,
+        _: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Missing dashboard extras should return an actionable error."""
+        ret = main(["ui"])
+
+        assert ret == 1
+        assert "celesto[dashboard]" in capsys.readouterr().err
+
+    @patch("celesto.cli.main.importlib.import_module")
+    def test_ui_invalid_port(
+        self,
+        mock_import: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Out-of-range ports should fail fast with usage error code."""
+        mock_import.return_value = MagicMock()
+
+        ret = main(["ui", "--port", "70000"])
+
+        assert ret == 2
+        assert "invalid port" in capsys.readouterr().err
+
+    @patch("celesto.cli.main.importlib.import_module")
+    def test_ui_auto_beta_for_prerelease_version(
+        self,
+        mock_import: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Pre-release celesto version should auto-enable beta UI assets."""
+        monkeypatch.setitem(main.__globals__, "_current_version_is_prerelease", lambda: True)
+        mock_uvicorn = MagicMock()
+
+        def _run(*args: object, **kwargs: object) -> None:
+            assert os.environ.get(DASHBOARD_ALLOW_BETA_ENV) == "1"
+
+        mock_uvicorn.run.side_effect = _run
+        mock_import.return_value = mock_uvicorn
+
+        os.environ.pop(DASHBOARD_ALLOW_BETA_ENV, None)
+        ret = main(["ui"])
+
+        assert ret == 0
+        assert DASHBOARD_ALLOW_BETA_ENV not in os.environ
+        assert "auto-enabled" in capsys.readouterr().out
+
+    @patch("celesto.cli.main.importlib.import_module")
+    def test_ui_no_auto_beta_for_stable_version(
+        self,
+        mock_import: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Stable celesto version should NOT auto-enable beta UI assets."""
+        monkeypatch.setitem(main.__globals__, "_current_version_is_prerelease", lambda: False)
+        mock_uvicorn = MagicMock()
+        mock_import.return_value = mock_uvicorn
+
+        os.environ.pop(DASHBOARD_ALLOW_BETA_ENV, None)
+        ret = main(["ui"])
+
+        assert ret == 0
+        assert DASHBOARD_ALLOW_BETA_ENV not in os.environ
+        assert "auto-enabled" not in capsys.readouterr().out
+
+
+class TestCliList:
+    """Tests for `celesto sandbox list`."""
+
+    @pytest.fixture
+    def mock_sdk_cls(self) -> Generator[MagicMock, None, None]:
+        with patch("celesto.vm.CelestoManager") as m:
+            m.return_value.__enter__.return_value = m.return_value
+            m.return_value.__exit__.side_effect = lambda *args: m.return_value.close()
+            # `_run_list` now calls `sdk.refresh_status(vm)` on every row.
+            # Default to a pass-through so the mock VMInfo objects survive.
+            m.return_value.refresh_status.side_effect = lambda vm: vm
+            yield m
+
+    def test_list_empty(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list` with no running VMs should print a friendly message."""
+        mock_sdk_cls.return_value.list_vms.return_value = []
+
+        ret = main(["sandbox", "list"])
+
+        assert ret == 0
+        assert "No running computers found." in capsys.readouterr().out
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=VMState.RUNNING)
+        mock_sdk_cls.return_value.close.assert_called_once()
+
+    def test_list_shows_vms(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list` should show sandbox identity and provenance."""
+        vms = [_make_vm_info("vm-abc123", VMState.RUNNING, "172.16.0.2", 2200, 12345)]
+        mock_sdk_cls.return_value.list_vms.return_value = vms
+
+        ret = main(["sandbox", "list"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "vm-abc123" in out
+        assert "running" in out
+        assert "12345" in out
+        assert "Celesto Computers" in out
+        assert "Name" in out
+        assert "Preset" not in out
+        assert "Status" in out
+        assert "PID" in out
+        assert "Total: 1 computer(s)." in out
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=VMState.RUNNING)
+
+    def test_list_all_shows_running_and_stopped_vms(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list --all` should include stopped VMs."""
+        vms = [
+            _make_vm_info("vm-abc123", VMState.RUNNING, "172.16.0.2", 2200, 12345),
+            _make_vm_info("vm-def456", VMState.STOPPED, "172.16.0.3", None, None),
+        ]
+        mock_sdk_cls.return_value.list_vms.return_value = vms
+
+        ret = main(["sandbox", "list", "--all"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "vm-abc123" in out
+        assert "vm-def456" in out
+        assert "stopped" in out
+        assert "Total: 2 computer(s)." in out
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=None)
+
+    def test_list_no_network(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list` should show '-' for a missing PID."""
+        vms = [_make_vm_info("vm-abc123", VMState.RUNNING, "", None, None)]
+        vms[0].network = None
+        mock_sdk_cls.return_value.list_vms.return_value = vms
+
+        ret = main(["sandbox", "list"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "vm-abc123" in out
+        assert "running" in out
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=VMState.RUNNING)
+        assert "PID" in out
+        assert "-" in out
+
+    def test_list_status_filter(
+        self,
+        mock_sdk_cls: MagicMock,
+    ) -> None:
+        """`celesto sandbox list --status running` passes status to list_vms."""
+        mock_sdk_cls.return_value.list_vms.return_value = []
+
+        ret = main(["sandbox", "list", "--status", "running"])
+
+        assert ret == 0
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=VMState.RUNNING)
+
+    def test_list_json(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list --json` should emit structured data for running VMs."""
+        mock_sdk_cls.return_value.list_vms.return_value = [
+            _make_vm_info("vm-abc123", VMState.RUNNING, "172.16.0.2", 2200, 12345),
+        ]
+
+        ret = main(["sandbox", "list", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.list"
+        assert payload["ok"] is True
+        assert payload["data"]["filters"] == {
+            "all": False,
+            "status": "running",
+        }
+        assert payload["data"]["vms"] == [
+            {
+                "name": "vm-abc123",
+                "preset": None,
+                "status": "running",
+                "ip_address": "172.16.0.2",
+                "ssh_port": 2200,
+                "pid": 12345,
+                "warnings": [],
+            }
+        ]
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=VMState.RUNNING)
+
+    def test_list_json_empty(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list --json` should emit an empty JSON array when nothing matches."""
+        mock_sdk_cls.return_value.list_vms.return_value = []
+
+        ret = main(["sandbox", "list", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["vms"] == []
+        assert payload["data"]["filters"] == {
+            "all": False,
+            "status": "running",
+        }
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=VMState.RUNNING)
+
+    def test_list_all_json(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list --all --json` should emit all VM rows."""
+        mock_sdk_cls.return_value.list_vms.return_value = [
+            _make_vm_info("vm-abc123", VMState.RUNNING, "172.16.0.2", 2200, 12345),
+            _make_vm_info("vm-def456", VMState.STOPPED, "172.16.0.3", None, None),
+        ]
+
+        ret = main(["sandbox", "list", "--all", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["filters"] == {"all": True, "status": None}
+        assert payload["data"]["vms"][0]["name"] == "vm-abc123"
+        assert payload["data"]["vms"][1]["status"] == "stopped"
+        assert payload["data"]["vms"][1]["ssh_port"] is None
+        mock_sdk_cls.return_value.list_vms.assert_called_once_with(status=None)
+
+    def test_list_status_filter_empty(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list --status stopped` with no results shows filtered message."""
+        mock_sdk_cls.return_value.list_vms.return_value = []
+
+        ret = main(["sandbox", "list", "--status", "stopped"])
+
+        assert ret == 0
+        assert "stopped" in capsys.readouterr().out
+
+    def test_list_sdk_error(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox list` prints error and returns 1 on unexpected failure."""
+        mock_sdk_cls.return_value.list_vms.side_effect = RuntimeError("db unavailable")
+
+        ret = main(["sandbox", "list"])
+
+        assert ret == 1
+        assert "Error: db unavailable" in capsys.readouterr().err
+        mock_sdk_cls.return_value.close.assert_called_once()
+
+    def test_list_flags_stale_workspace_mount(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """`celesto sandbox list` should keep listing VMs whose host mount is gone,
+        and print a warning naming the missing path."""
+        vm, missing = _make_vm_with_stale_mount(tmp_path)
+        mock_sdk_cls.return_value.list_vms.return_value = [vm]
+
+        ret = main(["sandbox", "list"])
+
+        # Rich may wrap long tmp paths across lines; flatten before asserting.
+        out = capsys.readouterr().out.replace("\n", "")
+        assert ret == 0
+        assert "vm-abc123" in out
+        assert "Warnings:" in out
+        assert str(missing) in out
+        # The warning explains what to do, not just what's wrong.
+        assert "celesto computer delete vm-abc123" in out
+
+    def test_list_warning_does_not_claim_running_sandbox_cannot_start(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """The warning must not falsely claim a running sandbox can't start.
+
+        The user can SSH into a sandbox that was already running when its
+        host folder got deleted — saying 'cannot start' contradicts what
+        they're seeing. The chosen wording sidesteps the consequence
+        entirely and just states the fact + the recovery.
+        """
+        vm, _ = _make_vm_with_stale_mount(tmp_path, vm_id="sbx-running")
+        mock_sdk_cls.return_value.list_vms.return_value = [vm]
+
+        ret = main(["sandbox", "list", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        warning = payload["data"]["vms"][0]["warnings"][0]
+        assert "cannot start" not in warning.lower()
+
+    def test_list_json_includes_warnings(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """`celesto sandbox list --json` should expose stale mounts via `warnings`."""
+        vm, missing = _make_vm_with_stale_mount(tmp_path)
+        mock_sdk_cls.return_value.list_vms.return_value = [vm]
+
+        ret = main(["sandbox", "list", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        warnings = payload["data"]["vms"][0]["warnings"]
+        assert len(warnings) == 1
+        # JSON consumers (agents) get the same self-contained message:
+        # what's wrong, the missing path, and how to recover.
+        assert str(missing) in warnings[0]
+        assert "missing" in warnings[0]
+        assert "celesto computer delete vm-abc123" in warnings[0]
+
+
+class TestCliInfo:
+    """Tests for `celesto sandbox info`."""
+
+    @pytest.fixture
+    def mock_sdk_cls(self) -> Generator[MagicMock, None, None]:
+        with patch("celesto.vm.CelestoManager") as m:
+            m.return_value.__enter__.return_value = m.return_value
+            m.return_value.__exit__.side_effect = lambda *args: m.return_value.close()
+            yield m
+
+    @staticmethod
+    def _make_info_vm(
+        vm_id: str = "sbx-pauling",
+        status: VMState = VMState.RUNNING,
+        backend: str = "qemu",
+        guest_ip: str | None = "10.0.2.15",
+        ssh_host_port: int | None = 2200,
+        pid: int | None = 4242,
+        vcpus: int = 2,
+        memory_mib: int = 1024,
+        rootfs_path: Path | None = None,
+        kernel_path: Path | None = None,
+        initrd_path: Path | None = None,
+    ) -> MagicMock:
+        vm = MagicMock()
+        vm.vm_id = vm_id
+        vm.status = status
+        vm.config.backend = backend
+        vm.config.vcpu_count = vcpus
+        vm.config.memory = memory_mib
+        vm.config.rootfs_path = rootfs_path
+        vm.config.kernel_path = kernel_path
+        vm.config.initrd_path = initrd_path
+        vm.pid = pid
+        if guest_ip is not None:
+            vm.network = MagicMock(spec=NetworkConfig)
+            vm.network.guest_ip = guest_ip
+            vm.network.ssh_host_port = ssh_host_port
+            vm.network.mode = "nat"
+            vm.network.bridge = None
+        else:
+            vm.network = None
+        return vm
+
+    def test_info_renders_full_table(
+        self,
+        mock_sdk_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox info <name>` should show the full details table."""
+        rootfs = tmp_path / "ubuntu-noble-minimal-qemu-x86_64" / "rootfs.qcow2"
+        rootfs.parent.mkdir(parents=True)
+        rootfs.write_bytes(b"\0" * (5 * 1024 * 1024))  # 5 MiB
+        mock_sdk_cls.return_value.state.get_vm.return_value = self._make_info_vm(
+            status=VMState.STOPPED, rootfs_path=rootfs
+        )
+
+        ret = main(["sandbox", "info", "sbx-pauling"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "sbx-pauling" in out
+        assert "stopped" in out
+        assert "qemu" in out
+        assert "10.0.2.15" in out
+        assert "2200" in out
+        assert "4242" in out
+        assert "CPUs" in out
+        assert "Memory" in out
+        assert "1024 MiB" in out
+        assert "Disk Size" in out
+        assert "5 MiB" in out
+        assert "ubuntu" in out
+        mock_sdk_cls.return_value.state.get_vm.assert_called_once_with("sbx-pauling")
+        mock_sdk_cls.return_value.close.assert_called_once()
+
+    def test_info_running_vm_queries_live_data(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """For running VMs, info should overlay OS and used memory from SSH."""
+        vm_info = self._make_info_vm(status=VMState.RUNNING)
+        mock_sdk_cls.return_value.data_dir = tmp_path
+        monkeypatch.setenv("CELESTO_DATA_DIR", str(tmp_path))
+        mock_sdk_cls.return_value.state.get_vm.return_value = vm_info
+        with patch("celesto.cli.main._query_live_vm_info") as mock_query:
+            mock_query.return_value = {
+                "os": "Ubuntu 24.04.1 LTS",
+                "memory_used": 312,
+            }
+
+            ret = main(["sandbox", "info", "sbx-pauling"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "Ubuntu 24.04.1 LTS" in out
+        assert "312 / 1024 MiB used" in out
+        mock_query.assert_called_once_with(vm_info, data_dir=tmp_path)
+
+    def test_info_running_vm_with_unreachable_ssh(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """If SSH probe fails, info should still render with placeholders."""
+        mock_sdk_cls.return_value.state.get_vm.return_value = self._make_info_vm(
+            status=VMState.RUNNING
+        )
+        with patch("celesto.cli.main._query_live_vm_info") as mock_query:
+            mock_query.return_value = {}
+
+            ret = main(["sandbox", "info", "sbx-pauling"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "1024 MiB" in out
+        # No "used" suffix when memory_used is unavailable.
+        assert "used" not in out
+
+    def test_info_handles_missing_network(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox info` should render '-' when the VM has no network."""
+        mock_sdk_cls.return_value.state.get_vm.return_value = self._make_info_vm(
+            status=VMState.STOPPED, guest_ip=None, ssh_host_port=None, pid=None
+        )
+
+        ret = main(["sandbox", "info", "sbx-pauling"])
+
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "stopped" in out
+        assert "-" in out
+
+    def test_info_json(
+        self,
+        mock_sdk_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox info --json` should emit a structured envelope."""
+        rootfs = tmp_path / "alpine-virt" / "rootfs.ext4"
+        rootfs.parent.mkdir(parents=True)
+        rootfs.write_bytes(b"\0" * (3 * 1024 * 1024))  # 3 MiB
+        mock_sdk_cls.return_value.state.get_vm.return_value = self._make_info_vm(
+            status=VMState.STOPPED, rootfs_path=rootfs
+        )
+
+        ret = main(["sandbox", "info", "sbx-pauling", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.info"
+        assert payload["ok"] is True
+        assert payload["data"]["vm"] == {
+            "name": "sbx-pauling",
+            "status": "stopped",
+            "os": "alpine",
+            "backend": "qemu",
+            "ip_address": "10.0.2.15",
+            "ssh_port": 2200,
+            "pid": 4242,
+            "vcpus": 2,
+            "memory": 1024,
+            "memory_used": None,
+            "disk_size": 3,
+            "network_mode": "nat",
+            "bridge": None,
+        }
+
+    def test_info_bridge_uses_human_copy_but_json_ip_is_null(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = self._make_info_vm(status=VMState.STOPPED)
+        vm.network.guest_ip = None
+        vm.network.ssh_host_port = None
+        vm.network.mode = "bridge"
+        vm.network.bridge = "br10"
+        mock_sdk_cls.return_value.state.get_vm.return_value = vm
+
+        assert main(["sandbox", "info", "sbx-pauling"]) == 0
+        human = capsys.readouterr().out
+        assert "Network Mode" in human
+        assert "bridge" in human
+        assert "br10" in human
+        assert "Managed inside the computer" in human
+
+        assert main(["sandbox", "info", "sbx-pauling", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["vm"]["ip_address"] is None
+        assert payload["data"]["vm"]["network_mode"] == "bridge"
+        assert payload["data"]["vm"]["bridge"] == "br10"
+
+    def test_info_not_found(
+        self,
+        mock_sdk_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox info` returns 1 and an error message when the VM is missing."""
+        mock_sdk_cls.return_value.state.get_vm.side_effect = RuntimeError(
+            "Computer 'ghost' not found"
+        )
+
+        ret = main(["sandbox", "info", "ghost"])
+
+        assert ret == 1
+        assert "Computer 'ghost' not found" in capsys.readouterr().err
+        mock_sdk_cls.return_value.close.assert_called_once()
+
+    def test_info_qcow2_uses_virtual_size(
+        self,
+        mock_sdk_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """For qcow2 rootfs, disk size should report the guest-visible virtual size."""
+        rootfs = tmp_path / "ubuntu" / "rootfs.qcow2"
+        rootfs.parent.mkdir(parents=True)
+        rootfs.write_bytes(b"\0" * (1 * 1024 * 1024))  # 1 MiB on disk
+        mock_sdk_cls.return_value.state.get_vm.return_value = self._make_info_vm(
+            status=VMState.STOPPED, rootfs_path=rootfs
+        )
+        with patch("celesto.facade._qcow2_virtual_size_mib", return_value=8192) as mock_qsize:
+            ret = main(["sandbox", "info", "sbx-pauling", "--json"])
+
+        assert ret == 0
+        mock_qsize.assert_called_once_with(rootfs)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["vm"]["disk_size"] == 8192
+
+
+class TestCliHelp:
+    """Help output for the top-level command groups."""
+
+    def test_sandbox_help_lists_nested_resource_groups(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`celesto sandbox --help` should expose sandbox-owned resources."""
+        ret = main(["sandbox", "--help"])
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "env" in out
+        assert "file" in out
+        assert "snapshot" in out
+        assert "port" in out
+        assert "cleanup" not in out
+
+    @pytest.mark.parametrize("command", ["env", "file"])
+    def test_old_root_sandbox_resource_groups_are_absent(
+        self,
+        command: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Sandbox-owned resource groups should not remain as root aliases."""
+        ret = main([command, "--help"])
+        assert ret == 2
+        assert "No such command" in capsys.readouterr().err
+
+
+class TestPortForwardState:
+    """Persistence of local port forwards."""
+
+    @patch("celesto.cli.main._port_forwards_path")
+    def test_track_port_forward_persists_transport_pid_and_replaces_stale_pair(
+        self,
+        mock_path: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        from celesto.cli.main import _track_port_forward
+
+        state_path = tmp_path / "forwards.json"
+        state_path.write_text(
+            json.dumps(
+                [
+                    {"host_port": 39876, "guest_port": 18789, "transport": "stale"},
+                    {"host_port": 40000, "guest_port": 3000, "transport": "qemu_hostfwd"},
+                ]
+            )
+        )
+        mock_path.return_value = state_path
+        tracked = MagicMock(transport="ssh_tunnel")
+        tracked.tunnel_proc.pid = 4321
+        vm = MagicMock()
+        vm._local_forwards = {(39876, 18789): tracked}
+
+        _track_port_forward(vm, "sbx-claw", 39876, 18789)
+
+        assert json.loads(state_path.read_text()) == [
+            {"host_port": 40000, "guest_port": 3000, "transport": "qemu_hostfwd"},
+            {
+                "host_port": 39876,
+                "guest_port": 18789,
+                "transport": "ssh_tunnel",
+                "pid": 4321,
+            },
+        ]
+
+    @patch("celesto.cli.main._port_forwards_path")
+    def test_track_port_forward_defaults_to_nftables_without_runtime_record(
+        self,
+        mock_path: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        from celesto.cli.main import _track_port_forward
+
+        state_path = tmp_path / "forwards.json"
+        mock_path.return_value = state_path
+        vm = MagicMock()
+        vm._local_forwards = {}
+
+        _track_port_forward(vm, "sbx-claw", 39876, 18789)
+
+        assert json.loads(state_path.read_text()) == [
+            {"host_port": 39876, "guest_port": 18789, "transport": "nftables"}
+        ]
+
+    @pytest.mark.parametrize(
+        "records",
+        [
+            [None],
+            [{}],
+            [{"host_port": 39876}],
+            [{"guest_port": 18789}],
+        ],
+    )
+    def test_load_port_forwards_rejects_invalid_records(
+        self,
+        records: list[object],
+        tmp_path: Path,
+    ) -> None:
+        from celesto.cli.main import _load_port_forwards_unlocked
+
+        state_path = tmp_path / "forward state.json"
+        state_path.write_text(json.dumps(records))
+
+        expected = (
+            f"Port forward state for 'sbx-claw' is corrupt. Run rm -- '{state_path}' to reset it."
+        )
+        with pytest.raises(RuntimeError, match="corrupt") as raised:
+            _load_port_forwards_unlocked("sbx-claw", state_path)
+
+        assert str(raised.value) == expected
+
+    def test_load_port_forwards_quotes_the_reset_path_when_json_is_unreadable(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        from celesto.cli.main import _load_port_forwards_unlocked
+
+        state_path = tmp_path / "forward state.json"
+        state_path.write_text("{")
+
+        expected = (
+            "Port forward state for 'sbx-claw' is unreadable. "
+            f"Run rm -- '{state_path}' to reset it."
+        )
+        with pytest.raises(RuntimeError, match="unreadable") as raised:
+            _load_port_forwards_unlocked("sbx-claw", state_path)
+
+        assert str(raised.value) == expected
+
+
+class TestPublishedHostHelpers:
+    """Host detection helpers used when pulling published images."""
+
+    @patch("celesto.cli.main.platform.machine")
+    def test_arch_helper_normalizes(self, mock_machine: MagicMock) -> None:
+        from celesto.cli.main import _host_arch_for_published
+
+        for raw, expected in [
+            ("x86_64", "amd64"),
+            ("amd64", "amd64"),
+            ("AMD64", "amd64"),
+            ("arm64", "arm64"),
+            ("aarch64", "arm64"),
+            ("ARM64", "arm64"),
+        ]:
+            mock_machine.return_value = raw
+            assert _host_arch_for_published() == expected, raw
+
+    @patch("celesto.cli.main.platform.machine", return_value="riscv64")
+    def test_arch_helper_rejects_unsupported(self, _mock_machine: MagicMock) -> None:
+        from celesto.cli.main import _host_arch_for_published
+
+        with pytest.raises(RuntimeError, match="Published images need an amd64 or arm64 processor"):
+            _host_arch_for_published()
+
+    @patch("celesto.cli.main.platform.system", return_value="FreeBSD")
+    def test_vmm_for_host_rejects_unsupported_os(self, _mock_system: MagicMock) -> None:
+        from celesto.cli.main import _vmm_for_host
+
+        with pytest.raises(RuntimeError, match="Published images need Linux or macOS"):
+            _vmm_for_host()
+
+
+class TestCliImage:
+    """Tests for the `celesto image` command group."""
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_json_already_cached(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A true no-op (cache dir untouched, nothing downloaded) reports
+        already_cached, and pulling to a non-default dir warns that
+        sandboxes won't read it."""
+        from celesto.images.manager import LocalImage
+        from celesto.images.published import cache_name
+
+        kernel = tmp_path / "vmlinux.bin"
+        rootfs = tmp_path / "rootfs.ext4"
+        kernel.touch()
+        rootfs.touch()
+        # The cache dir must pre-exist for the pull to count as a no-op.
+        (tmp_path / cache_name("ubuntu", "amd64", "firecracker")).mkdir()
+        mock_ensure_published.return_value = LocalImage(
+            name="ubuntu-cache",
+            kernel_path=kernel,
+            rootfs_path=rootfs,
+        )
+
+        ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "image.pull"
+        assert payload["ok"] is True
+        assert payload["data"]["preset"] == "ubuntu"
+        assert payload["data"]["arch"] == "amd64"
+        assert payload["data"]["vmm"] == "firecracker"
+        assert payload["data"]["os"] == "ubuntu"
+        assert payload["data"]["name"] == cache_name("ubuntu", "amd64", "firecracker")
+        assert payload["data"]["already_cached"] is True
+        # tmp_path is not where sandbox starts look for images.
+        assert len(payload["data"]["warnings"]) == 1
+        assert "CELESTO_IMAGE_DIR" in payload["data"]["warnings"][0]
+        mock_ensure_published.assert_called_once()
+        call = mock_ensure_published.call_args
+        assert call.args == ("ubuntu", "amd64", "firecracker", "ubuntu")
+        assert call.kwargs["cache_dir"] == tmp_path
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_decompression_is_not_already_cached(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Work without downloads (e.g. rootfs decompression) must not be
+        reported as a cache hit (regression)."""
+        from celesto.images.manager import LocalImage
+        from celesto.images.published import cache_name
+
+        cache_dir = tmp_path / cache_name("ubuntu", "amd64", "firecracker")
+        cache_dir.mkdir()
+        dir_mtime_ns = cache_dir.stat().st_mtime_ns
+
+        def fake_ensure(*args: object, **kwargs: object) -> LocalImage:
+            # Simulate decompression: a file appears in the cache dir
+            # without any on_download callback firing.
+            rootfs = cache_dir / "rootfs.ext4"
+            rootfs.write_text("decompressed")
+            # The kernel stamps directory mtimes from a coarse clock, so a
+            # fast decompression genuinely leaves the mtime untouched. Pin it
+            # so this regression cannot pass by winning a timing race.
+            os.utime(cache_dir, ns=(dir_mtime_ns, dir_mtime_ns))
+            return LocalImage(
+                name="ubuntu-cache", kernel_path=cache_dir / "vmlinux.bin", rootfs_path=rootfs
+            )
+
+        mock_ensure_published.side_effect = fake_ensure
+
+        ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["already_cached"] is False
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_unfingerprintable_cache_is_not_a_cache_hit(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A cache we cannot fully read must not be reported as a no-op pull.
+
+        If the same file were skipped before and after, the two scans could
+        match while the cache actually changed, so an unreadable entry has to
+        fail closed rather than silently shrink the comparison.
+        """
+        from celesto.images.manager import LocalImage
+        from celesto.images.published import cache_name
+
+        cache_dir = tmp_path / cache_name("ubuntu", "amd64", "firecracker")
+        cache_dir.mkdir()
+        rootfs = cache_dir / "rootfs.ext4"
+        rootfs.write_text("cached")
+
+        mock_ensure_published.side_effect = lambda *a, **k: LocalImage(
+            name="ubuntu-cache", kernel_path=cache_dir / "vmlinux.bin", rootfs_path=rootfs
+        )
+
+        real_stat = Path.stat
+
+        def unreadable(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if self.name == "rootfs.ext4":
+                raise PermissionError(13, "Permission denied")
+            return real_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch.object(Path, "stat", unreadable):
+            ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["already_cached"] is False
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_unreadable_subdirectory_is_not_a_cache_hit(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A directory we cannot descend into must not read as a complete scan.
+
+        ``Path.rglob`` silently skips a directory it cannot open, so a scan
+        that missed a whole subtree would otherwise compare equal to the next
+        one and report a real pull as cached.
+        """
+        from celesto.images.manager import LocalImage
+        from celesto.images.published import cache_name
+
+        cache_dir = tmp_path / cache_name("ubuntu", "amd64", "firecracker")
+        layers = cache_dir / "layers"
+        layers.mkdir(parents=True)
+        rootfs = cache_dir / "rootfs.ext4"
+        rootfs.write_text("cached")
+        (layers / "layer0.bin").write_text("cached")
+
+        mock_ensure_published.side_effect = lambda *a, **k: LocalImage(
+            name="ubuntu-cache", kernel_path=cache_dir / "vmlinux.bin", rootfs_path=rootfs
+        )
+
+        real_scandir = os.scandir
+
+        def unreadable(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        ) -> object:
+            if Path(os.fsdecode(path)) == layers:
+                raise PermissionError(13, "Permission denied", str(layers))
+            return real_scandir(path)
+
+        with patch("celesto.cli.image.os.scandir", side_effect=unreadable):
+            ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["already_cached"] is False
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_disk_error_names_disk_recovery(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Disk failures must not be blamed on the network (regression)."""
+        mock_ensure_published.side_effect = OSError(28, "No space left on device")
+
+        ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert "network" not in payload["error"]["recovery"].lower()
+        assert "disk space" in payload["error"]["recovery"]
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_retry_command_keeps_flags(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The suggested retry reproduces the user's invocation (regression:
+        it used to drop --os/--image-dir)."""
+        from celesto.exceptions import ImageError
+
+        mock_ensure_published.side_effect = ImageError("Download failed")
+
+        ret = main(
+            ["image", "pull", "ubuntu", "--os", "ubuntu", "--image-dir", str(tmp_path), "--json"]
+        )
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert "--os ubuntu" in payload["error"]["recovery"]
+        assert "--image-dir" in payload["error"]["recovery"]
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_json_downloads(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A fresh download (callback fired) reports already_cached=False."""
+        from celesto.images.manager import LocalImage
+
+        kernel = tmp_path / "vmlinux.bin"
+        rootfs = tmp_path / "rootfs.ext4"
+        kernel.touch()
+        rootfs.touch()
+
+        def fake_ensure(*args: object, **kwargs: object) -> LocalImage:
+            on_download = kwargs["on_download"]
+            assert callable(on_download)
+            on_download("kernel", 1024, 2048)
+            on_download("rootfs", 512, 512)
+            return LocalImage(name="ubuntu-cache", kernel_path=kernel, rootfs_path=rootfs)
+
+        mock_ensure_published.side_effect = fake_ensure
+
+        ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["data"]["already_cached"] is False
+
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_unknown_preset_json(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        ret = main(["image", "pull", "nosuchpreset", "--json"])
+
+        assert ret == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "image.pull"
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "invalid_input"
+        assert "ubuntu" in payload["error"]["message"]
+
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_unpublished_combo_json(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A valid preset with an unpublished os flavour names the default recovery."""
+        ret = main(["image", "pull", "ubuntu", "--os", "alpine", "--json"])
+
+        assert ret == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"]["code"] == "invalid_input"
+        assert "celesto image pull ubuntu" in payload["error"]["message"]
+
+    @patch(
+        "celesto.cli.main._host_arch_for_published",
+        side_effect=RuntimeError("Unsupported host architecture for published images: 'mips'."),
+    )
+    def test_image_pull_unsupported_host_json(
+        self,
+        mock_arch: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """An undetectable host platform asks for explicit --arch/--vmm."""
+        ret = main(["image", "pull", "ubuntu", "--json"])
+
+        assert ret == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"]["code"] == "invalid_input"
+        assert "--arch amd64 --vmm firecracker" in payload["error"]["message"]
+
+    @patch("celesto.images.published.ensure_published_image")
+    @patch("celesto.cli.main._vmm_for_host", return_value="firecracker")
+    @patch("celesto.cli.main._host_arch_for_published", return_value="amd64")
+    def test_image_pull_download_failure_json(
+        self,
+        mock_arch: MagicMock,
+        mock_vmm: MagicMock,
+        mock_ensure_published: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from celesto.exceptions import ImageError
+
+        mock_ensure_published.side_effect = ImageError("Download failed for https://…: 403")
+
+        ret = main(["image", "pull", "ubuntu", "--image-dir", str(tmp_path), "--json"])
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert "celesto image pull ubuntu" in payload["error"]["recovery"]
+
+    def test_image_pull_parse_error_command_name(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Parse-time errors carry the dotted image.pull command name."""
+        ret = main(["image", "pull", "--not-a-flag", "--json"])
+
+        assert ret == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "image.pull"
+        assert "celesto image pull --help" in payload["error"]["recovery"]
+
+    @pytest.mark.parametrize(
+        ("verb", "expected"),
+        [
+            ("publish", "computer.port_publish"),
+            ("list", "sandbox.port.list"),
+            ("unpublish", "computer.port_unpublish"),
+        ],
+    )
+    def test_computer_port_parse_error_command_name(
+        self, verb: str, expected: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Parse-time errors match the dotted name successful runs report."""
+        ret = main(["computer", "port", verb, "--not-a-flag", "--json"])
+
+        assert ret == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == expected
+
+
+class TestCliExec:
+    """Tests for `celesto sandbox exec`."""
+
+    @pytest.fixture
+    def mock_vm_cls(self) -> Generator[MagicMock, None, None]:
+        with patch("celesto.facade.Celesto") as m:
+            yield m
+
+    def _setup_vm(self, mock_vm_cls: MagicMock) -> MagicMock:
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        vm.status = VMState.RUNNING
+        mock_vm_cls.from_id.return_value = vm
+        return vm
+
+    def test_exec_prints_stdout_and_returns_exit_code(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`sandbox exec` runs the command and passes output/exit code through."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="hi\n", stderr="")
+
+        ret = main(["sandbox", "exec", "vm001", "--", "echo", "hi"])
+
+        assert ret == 0
+        vm.run.assert_called_once_with("echo hi", timeout=30)
+        captured = capsys.readouterr()
+        assert captured.out == "hi\n"
+        vm.close.assert_called_once()
+
+    def test_exec_preserves_quoting(self, mock_vm_cls: MagicMock) -> None:
+        """Command tokens are re-joined with shell quoting preserved."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="", stderr="")
+
+        main(["sandbox", "exec", "vm001", "--", "echo", "hello world"])
+
+        vm.run.assert_called_once_with("echo 'hello world'", timeout=30)
+
+    def test_exec_nonzero_exit_code_propagates(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A failing guest command surfaces its exit code and stderr."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=3, stdout="", stderr="boom\n")
+
+        ret = main(["sandbox", "exec", "vm001", "--", "false"])
+
+        assert ret == 3
+        assert capsys.readouterr().err == "boom\n"
+
+    def test_exec_json_envelope(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`--json` emits the command result as a JSON envelope."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="out", stderr="err")
+
+        ret = main(["sandbox", "exec", "vm001", "--json", "--", "echo", "out"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.exec"
+        assert payload["data"] == {"exit_code": 0, "stdout": "out", "stderr": "err"}
+
+    def test_exec_custom_timeout(self, mock_vm_cls: MagicMock) -> None:
+        """`--timeout` is forwarded to the facade run call."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="", stderr="")
+
+        main(["sandbox", "exec", "vm001", "--timeout", "5", "--", "sleep", "1"])
+
+        vm.run.assert_called_once_with("sleep 1", timeout=5)
+
+    def test_exec_lookup_failure_prints_error(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A missing sandbox surfaces a human-facing error."""
+        mock_vm_cls.from_id.side_effect = Exception("Computer 'missing' not found")
+
+        ret = main(["sandbox", "exec", "missing", "--", "ls"])
+
+        assert ret == 1
+        assert "not found" in capsys.readouterr().err
+
+    def test_exec_fails_when_not_running(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A stopped sandbox is not started implicitly; exec errors out."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.status = VMState.STOPPED
+
+        ret = main(["sandbox", "exec", "vm001", "--", "ls"])
+
+        assert ret == 1
+        err = capsys.readouterr().err
+        assert "not running" in err
+        vm.run.assert_not_called()
+        vm.start.assert_not_called()
+        vm.close.assert_called_once()
+
+    def test_exec_not_running_json_recovery(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The not-running error carries a JSON recovery that mentions --start."""
+        vm = self._setup_vm(mock_vm_cls)
+        vm.status = VMState.STOPPED
+
+        ret = main(["sandbox", "exec", "vm001", "--json", "--", "ls"])
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"]["code"] == "not_running"
+        assert "--start" in payload["error"]["recovery"]
+        vm.run.assert_not_called()
+
+    def test_exec_start_flag_boots_stopped_sandbox(
+        self,
+        mock_vm_cls: MagicMock,
+    ) -> None:
+        """`--start` starts a stopped sandbox before running the command."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.status = VMState.STOPPED
+        vm.run.return_value = CommandResult(exit_code=0, stdout="ok\n", stderr="")
+
+        ret = main(["sandbox", "exec", "vm001", "--start", "--", "echo", "ok"])
+
+        assert ret == 0
+        vm.start.assert_called_once()
+        vm.run.assert_called_once_with("echo ok", timeout=30)
+
+    def test_exec_json_nonzero_populates_error(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A non-zero guest exit keeps the envelope's ok<->error invariant."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=2, stdout="partial", stderr="nope")
+
+        ret = main(["sandbox", "exec", "vm001", "--json", "--", "false"])
+
+        assert ret == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "command_failed"
+        assert "2" in payload["error"]["message"]
+        # stdout/stderr are still available to the consumer on failure.
+        assert payload["data"] == {"exit_code": 2, "stdout": "partial", "stderr": "nope"}
+
+    def test_exec_broken_pipe_exits_cleanly(self, mock_vm_cls: MagicMock) -> None:
+        """A reader closing the pipe (`| head`) does not surface as an error."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="data", stderr="")
+        fake_stdout = MagicMock()
+        fake_stdout.write.side_effect = BrokenPipeError()
+
+        with (
+            patch("celesto.cli.main.sys.stdout", fake_stdout),
+            patch("celesto.cli.main._suppress_broken_pipe") as suppress_pipe,
+        ):
+            ret = main(["sandbox", "exec", "vm001", "--", "echo", "data"])
+
+        assert ret == 0
+        suppress_pipe.assert_called_once()
+
+    def test_exec_stderr_survives_broken_stdout(
+        self,
+        mock_vm_cls: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A closed stdout pipe must not swallow the command's stderr."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="out", stderr="err\n")
+        fake_stdout = MagicMock()
+        fake_stdout.write.side_effect = BrokenPipeError()
+
+        with (
+            patch("celesto.cli.main.sys.stdout", fake_stdout),
+            patch("celesto.cli.main._suppress_broken_pipe"),
+        ):
+            ret = main(["sandbox", "exec", "vm001", "--", "x"])
+
+        assert ret == 0
+        # stderr is still delivered even though the stdout write broke.
+        assert capsys.readouterr().err == "err\n"
+
+    def test_exec_json_broken_pipe_suppressed(self, mock_vm_cls: MagicMock) -> None:
+        """A closed pipe during the JSON emit is handled, not left to noise at exit."""
+
+        vm = self._setup_vm(mock_vm_cls)
+        vm.run.return_value = CommandResult(exit_code=0, stdout="x", stderr="")
+
+        with (
+            patch("celesto.cli.main.emit_json", side_effect=BrokenPipeError),
+            patch("celesto.cli.main._suppress_broken_pipe") as suppress_pipe,
+        ):
+            ret = main(["sandbox", "exec", "vm001", "--json", "--", "echo", "x"])
+
+        assert ret == 0
+        suppress_pipe.assert_called_once()
+
+
+class TestCliLogs:
+    """Tests for `celesto sandbox logs`."""
+
+    @pytest.fixture
+    def mock_vm_cls(self) -> Generator[MagicMock, None, None]:
+        with patch("celesto.facade.Celesto") as m:
+            yield m
+
+    def _setup_vm(self, mock_vm_cls: MagicMock, data_dir: Path) -> MagicMock:
+        vm = MagicMock()
+        vm.vm_id = "vm001"
+        vm.data_dir = data_dir
+        mock_vm_cls.from_id.return_value = vm
+        return vm
+
+    def test_logs_prints_tail(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`sandbox logs` prints the last N lines of the host log."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+        (tmp_path / "vm001.log").write_text("line1\nline2\nline3\n")
+
+        ret = main(["sandbox", "logs", "vm001", "--tail", "2"])
+
+        assert ret == 0
+        assert capsys.readouterr().out == "line2\nline3\n"
+
+    @pytest.mark.parametrize("tail", ["0", "-5"])
+    def test_browser_logs_rejects_non_positive_tail(
+        self,
+        tail: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`browser logs --tail` must reject a count below one, as `sandbox logs` does."""
+        ret = main(["browser", "logs", "browser-abc123", "--tail", tail])
+
+        assert ret == 2
+        assert "Invalid value" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "args",
+        [["sandbox", "logs", "vm001"], ["browser", "logs", "browser-abc123"]],
+    )
+    def test_logs_tail_rejects_zero_for_every_command(
+        self,
+        args: list[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`sandbox logs` and `browser logs` must reject `--tail 0` in the same way."""
+        ret = main([*args, "--tail", "0"])
+
+        assert ret == 2
+        assert "Invalid value" in capsys.readouterr().err
+
+    @patch("celesto.browser._BrowserSandbox")
+    def test_browser_logs_accepts_positive_tail(self, mock_browser_cls: MagicMock) -> None:
+        """A positive tail count is still accepted and reaches the session."""
+        session = MagicMock()
+        session._session_config.mode = "browser"
+        session.logs.return_value = "a\nb\n"
+        mock_browser_cls.from_id.return_value = session
+
+        ret = main(["browser", "logs", "browser-abc123", "--tail", "5"])
+
+        assert ret == 0
+        session.logs.assert_called_once_with(tail=5)
+
+    def test_logs_json_payload(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`--json` returns the log path and the tailed lines."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+        (tmp_path / "vm001.log").write_text("a\nb\nc\n")
+
+        ret = main(["sandbox", "logs", "vm001", "--tail", "2", "--json"])
+
+        assert ret == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["command"] == "sandbox.logs"
+        assert payload["data"]["lines"] == ["b", "c"]
+        assert payload["data"]["path"].endswith("vm001.log")
+
+    def test_logs_missing_file_errors(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A sandbox with no log file yields an actionable error."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+
+        ret = main(["sandbox", "logs", "vm001"])
+
+        assert ret == 1
+        assert "No logs found" in capsys.readouterr().err
+
+    def test_logs_missing_file_json(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Missing-log error is also emitted as a JSON envelope with recovery."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+
+        ret = main(["sandbox", "logs", "vm001", "--json"])
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "not_found"
+        assert "celesto computer start vm001" in payload["error"]["recovery"]
+
+    def test_logs_follow_rejected_in_json(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`--follow --json` is refused because streaming has no envelope."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+        (tmp_path / "vm001.log").write_text("x\n")
+
+        ret = main(["sandbox", "logs", "vm001", "--follow", "--json"])
+
+        assert ret == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"]["code"] == "invalid_input"
+
+    def test_logs_follow_no_trailing_newline_keeps_line_intact(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """--follow must not append a newline to a final line still being written."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+        (tmp_path / "vm001.log").write_text("Booting")  # no trailing newline
+
+        # KeyboardInterrupt breaks out of the follow loop immediately after the
+        # initial tail is printed, so the test does not block.
+        with patch("time.sleep", side_effect=KeyboardInterrupt):
+            ret = main(["sandbox", "logs", "vm001", "--follow"])
+
+        assert ret == 0
+        assert capsys.readouterr().out == "Booting"
+
+    def test_logs_broken_pipe_exits_cleanly(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """A reader closing the pipe (`| head`) does not surface as an error."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+        (tmp_path / "vm001.log").write_text("a\nb\n")
+        fake_stdout = MagicMock()
+        fake_stdout.write.side_effect = BrokenPipeError()
+
+        with (
+            patch("celesto.cli.main.sys.stdout", fake_stdout),
+            patch("celesto.cli.main._suppress_broken_pipe") as suppress_pipe,
+        ):
+            ret = main(["sandbox", "logs", "vm001"])
+
+        assert ret == 0
+        suppress_pipe.assert_called_once()
+
+    def test_logs_json_broken_pipe_suppressed(
+        self,
+        mock_vm_cls: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """A closed pipe during the JSON emit does not re-raise via the outer handler."""
+        self._setup_vm(mock_vm_cls, tmp_path)
+        (tmp_path / "vm001.log").write_text("a\nb\n")
+
+        with (
+            patch("celesto.cli.main.emit_json", side_effect=BrokenPipeError),
+            patch("celesto.cli.main._suppress_broken_pipe") as suppress_pipe,
+        ):
+            ret = main(["sandbox", "logs", "vm001", "--json"])
+
+        assert ret == 0
+        suppress_pipe.assert_called_once()
+
+
+class TestCliCompletion:
+    """Tests for `celesto completion` and dynamic sandbox-name completion."""
+
+    def test_completion_bash_emits_script(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """`celesto completion bash` prints a sourceable completion script."""
+        ret = main(["completion", "bash"])
+
+        assert ret == 0
+        assert "_CELESTO_COMPLETE" in capsys.readouterr().out
+
+    def test_completion_invalid_shell(self) -> None:
+        """An unsupported shell is a usage error."""
+        from click.testing import CliRunner
+
+        result = CliRunner().invoke(build_cli(), ["completion", "powershell"])
+        assert result.exit_code == 2
+
+    @pytest.fixture
+    def fake_home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("ZDOTDIR", raising=False)
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        # The suite may run as root (containers); without this the sudo-aware
+        # home resolution would ignore the monkeypatched HOME.
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        return tmp_path
+
+    def test_completion_install_bash_writes_script_and_rc_line(
+        self,
+        fake_home: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """`completion bash --install` persists the script and sources it from ~/.bashrc."""
+        # Pin the platform: ~/.bashrc is the Linux answer, and the macOS answer
+        # has its own test below. Without this the assertion tracks the host.
+        with patch("celesto.cli.completion.platform.system", return_value="Linux"):
+            ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        script_path = fake_home / ".celesto" / "completions" / "celesto.bash"
+        assert "_CELESTO_COMPLETE" in script_path.read_text()
+        bashrc = (fake_home / ".bashrc").read_text()
+        assert str(script_path) in bashrc
+        out = " ".join(capsys.readouterr().out.split())
+        assert "Open a new shell" in out
+
+    def test_completion_install_is_idempotent(self, fake_home: Path) -> None:
+        """Re-running --install refreshes the script without duplicating the rc line."""
+        with patch("celesto.cli.completion.platform.system", return_value="Linux"):
+            main(["completion", "bash", "--install"])
+            ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        script_path = fake_home / ".celesto" / "completions" / "celesto.bash"
+        bashrc = (fake_home / ".bashrc").read_text()
+        assert bashrc.count(str(script_path)) == 1
+
+    def test_completion_install_zsh_respects_zdotdir(
+        self,
+        fake_home: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """`completion zsh --install` writes the source line to $ZDOTDIR/.zshrc."""
+        zdotdir = tmp_path / "zdot"
+        zdotdir.mkdir()
+        monkeypatch.setenv("ZDOTDIR", str(zdotdir))
+
+        ret = main(["completion", "zsh", "--install"])
+
+        assert ret == 0
+        script_path = fake_home / ".celesto" / "completions" / "celesto.zsh"
+        assert str(script_path) in (zdotdir / ".zshrc").read_text()
+
+    def test_completion_install_fish_writes_autoload_file(self, fake_home: Path) -> None:
+        """`completion fish --install` creates the autoloaded completions file."""
+        ret = main(["completion", "fish", "--install"])
+
+        assert ret == 0
+        target = fake_home / ".config" / "fish" / "completions" / "celesto.fish"
+        assert "celesto" in target.read_text()
+        # fish autoloads the directory; no startup-file edit should happen.
+        assert not (fake_home / ".bashrc").exists()
+
+    def test_completion_install_failure_names_recovery(
+        self,
+        fake_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A write failure yields an actionable error, not a traceback."""
+        blocker = fake_home / "not-a-dir"
+        blocker.write_text("")
+        monkeypatch.setenv("HOME", str(blocker))
+
+        ret = main(["completion", "bash", "--install"])
+
+        assert ret == 1
+        err = " ".join(capsys.readouterr().err.split())
+        assert "Could not set up tab completion" in err
+        # Plain English, not a raw exception repr with errno codes.
+        assert "Errno" not in err
+
+    def test_completion_install_quotes_path_with_apostrophe(self, fake_home: Path) -> None:
+        """A home path containing a single quote yields a shell-safe source line."""
+        import shlex
+
+        quirky_home = fake_home / "o'brien"
+        quirky_home.mkdir()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("HOME", str(quirky_home))
+            with patch("celesto.cli.completion.platform.system", return_value="Linux"):
+                ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        script_path = quirky_home / ".celesto" / "completions" / "celesto.bash"
+        bashrc = (quirky_home / ".bashrc").read_text()
+        assert f"source {shlex.quote(str(script_path))}" in bashrc
+
+    def test_completion_install_reenables_commented_line(self, fake_home: Path) -> None:
+        """A commented-out managed line is replaced by an active one, not kept."""
+        script_path = fake_home / ".celesto" / "completions" / "celesto.bash"
+        bashrc = fake_home / ".bashrc"
+        bashrc.write_text(f"# source {script_path}  # celesto tab completion\nalias ll='ls -la'\n")
+
+        ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        content = bashrc.read_text()
+        assert f"source {script_path}  # celesto tab completion" in content
+        assert f"# source {script_path}" not in content
+        # User content is untouched.
+        assert "alias ll='ls -la'" in content
+
+    def test_completion_install_replaces_stale_managed_line(self, fake_home: Path) -> None:
+        """A managed line pointing at an old path is replaced, not duplicated."""
+        bashrc = fake_home / ".bashrc"
+        bashrc.write_text(
+            "source /old/home/.celesto/completions/celesto.bash  # celesto tab completion\n"
+        )
+
+        ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        content = bashrc.read_text()
+        assert "/old/home/" not in content
+        script_path = fake_home / ".celesto" / "completions" / "celesto.bash"
+        assert content.count("# celesto tab completion") == 1
+        assert str(script_path) in content
+
+    def test_completion_install_respects_user_written_line(self, fake_home: Path) -> None:
+        """A source line the user wrote themselves is honored, not duplicated."""
+        bashrc = fake_home / ".bashrc"
+        bashrc.write_text("source ~/.celesto/completions/celesto.bash\n")
+
+        ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        content = bashrc.read_text()
+        # No managed line added; the user's own line is untouched.
+        assert "# celesto tab completion" not in content
+        assert content == "source ~/.celesto/completions/celesto.bash\n"
+
+    def test_completion_install_preserves_non_utf8_rc(self, fake_home: Path) -> None:
+        """An rc file with undecodable bytes is appended to without corruption."""
+        bashrc = fake_home / ".bashrc"
+        bashrc.write_bytes(b"alias x='y'\n\xff\xfe raw bytes\n")
+
+        ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        raw = bashrc.read_bytes()
+        assert b"\xff\xfe raw bytes" in raw
+        assert b"# celesto tab completion" in raw
+
+    def test_completion_install_creates_missing_zdotdir(
+        self,
+        fake_home: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """ZDOTDIR pointing at a not-yet-existing directory is created, not an error."""
+        zdotdir = tmp_path / "zdot-missing"
+        monkeypatch.setenv("ZDOTDIR", str(zdotdir))
+
+        ret = main(["completion", "zsh", "--install"])
+
+        assert ret == 0
+        assert (zdotdir / ".zshrc").exists()
+
+    def test_completion_install_zsh_script_guards_compinit(self, fake_home: Path) -> None:
+        """The installed zsh script initializes compinit before compdef runs."""
+        ret = main(["completion", "zsh", "--install"])
+
+        assert ret == 0
+        script = (fake_home / ".celesto" / "completions" / "celesto.zsh").read_text()
+        # The compinit guard must run before click's `compdef` registration.
+        assert "autoload -Uz compinit" in script
+        assert script.index("autoload -Uz compinit") < script.index("compdef _celesto_completion")
+
+    def test_completion_install_bash_on_macos_uses_bash_profile(
+        self,
+        fake_home: Path,
+    ) -> None:
+        """On macOS, bash login shells read ~/.bash_profile, so install targets it."""
+        with patch("celesto.cli.completion.platform.system", return_value="Darwin"):
+            ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        assert (fake_home / ".bash_profile").exists()
+        assert not (fake_home / ".bashrc").exists()
+
+    def test_completion_install_under_sudo_targets_real_user_home(
+        self,
+        fake_home: Path,
+        tmp_path: Path,
+    ) -> None:
+        """Under sudo, files land in the invoking user's home, not root's."""
+        sudo_home = tmp_path / "real-user"
+        sudo_home.mkdir()
+        sudo_info = MagicMock()
+        sudo_info.pw_dir = str(sudo_home)
+        sudo_info.pw_uid = os.getuid()
+        sudo_info.pw_gid = os.getgid()
+
+        with (
+            patch("celesto.vm._get_sudo_user_info", return_value=sudo_info),
+            patch("celesto.cli.completion.platform.system", return_value="Linux"),
+        ):
+            ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        script_path = sudo_home / ".celesto" / "completions" / "celesto.bash"
+        assert script_path.exists()
+        assert str(script_path) in (sudo_home / ".bashrc").read_text()
+        # Nothing written into the (fake) root home.
+        assert not (fake_home / ".bashrc").exists()
+
+    def test_completion_install_collapses_duplicate_managed_lines(
+        self,
+        fake_home: Path,
+    ) -> None:
+        """Two identical managed lines (e.g. concurrent installs) collapse to one."""
+        script_path = fake_home / ".celesto" / "completions" / "celesto.bash"
+        line = f"source {script_path}  # celesto tab completion"
+        bashrc = fake_home / ".bashrc"
+        bashrc.write_text(f"{line}\n{line}\n")
+
+        ret = main(["completion", "bash", "--install"])
+
+        assert ret == 0
+        assert bashrc.read_text().count("# celesto tab completion") == 1
+
+    def test_completion_install_sudo_chowns_created_ancestors(
+        self,
+        fake_home: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Every directory created below the user's home is chowned, however deep."""
+        sudo_home = tmp_path / "real-user"
+        sudo_home.mkdir()
+        # A custom fish config dir several levels deep inside the user's home.
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(sudo_home / "nested" / "cfg"))
+        sudo_info = MagicMock()
+        sudo_info.pw_dir = str(sudo_home)
+        sudo_info.pw_uid = os.getuid()
+        sudo_info.pw_gid = os.getgid()
+
+        chowned: list[str] = []
+        with (
+            patch("celesto.vm._get_sudo_user_info", return_value=sudo_info),
+            patch(
+                "celesto.cli.completion.os.chown",
+                side_effect=lambda p, *_: chowned.append(str(p)),
+            ),
+        ):
+            ret = main(["completion", "fish", "--install"])
+
+        assert ret == 0
+        base = sudo_home / "nested" / "cfg" / "fish" / "completions"
+        for expected in (
+            base / "celesto.fish",
+            base,
+            base.parent,
+            sudo_home / "nested" / "cfg",
+            sudo_home / "nested",
+        ):
+            assert str(expected) in chowned
+
+    def test_complete_sandbox_names_filters_by_prefix(self) -> None:
+        """The completion callback returns matching sandbox names."""
+        from celesto.cli.commands.options import complete_sandbox_names
+
+        state = MagicMock()
+        state.list_vms.return_value = [_make_vm_info("web-1"), _make_vm_info("api-2")]
+
+        with (
+            patch("celesto.cli.state.create_cli_state_manager", return_value=state),
+            patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp")),
+        ):
+            items = complete_sandbox_names(MagicMock(), MagicMock(), "web")
+
+        assert [item.value for item in items] == ["web-1"]
+        # The lighter state store is used, not CelestoManager (which would
+        # create disk/snapshot dirs just to complete a name).
+        state.close.assert_called_once()
+
+    def test_complete_sandbox_names_never_raises(self) -> None:
+        """A backend failure yields no suggestions instead of a traceback."""
+        from celesto.cli.commands.options import complete_sandbox_names
+
+        with patch("celesto.cli.state.create_cli_state_manager", side_effect=Exception("no db")):
+            items = complete_sandbox_names(MagicMock(), MagicMock(), "")
+
+        assert items == []
+
+    def test_complete_browser_session_names_uses_browser_namespace(self) -> None:
+        """Browser completion lists browser session ids, not sandbox vm_ids."""
+        from celesto.cli.commands.options import complete_browser_session_names
+
+        state = MagicMock()
+        session_a = MagicMock()
+        session_a.session_id = "brs-alpha"
+        session_b = MagicMock()
+        session_b.session_id = "brs-beta"
+        state.list_browser_sessions.return_value = [session_a, session_b]
+
+        with (
+            patch("celesto.cli.state.create_cli_state_manager", return_value=state),
+            patch("celesto.vm.resolve_data_dir", return_value=Path("/tmp")),
+        ):
+            items = complete_browser_session_names(MagicMock(), MagicMock(), "brs-a")
+
+        assert [item.value for item in items] == ["brs-alpha"]
+        state.close.assert_called_once()
+
+    def test_complete_browser_session_names_never_raises(self) -> None:
+        """A failure to open the state store yields no suggestions."""
+        from celesto.cli.commands.options import complete_browser_session_names
+
+        with patch("celesto.cli.state.create_cli_state_manager", side_effect=Exception("no db")):
+            items = complete_browser_session_names(MagicMock(), MagicMock(), "")
+
+        assert items == []
